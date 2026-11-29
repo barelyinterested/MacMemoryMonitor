@@ -288,8 +288,10 @@ final class Monitor: ObservableObject {
         }
         // Route GUI app CPU hogs through polite NSRunningApplication.terminate() so macOS can show
         // unsaved-document Save prompts, instead of hitting a GUI app with raw SIGTERM → SIGKILL.
+        // Look up in `lastScan.groups` (pre-minRowMemory filter) so low-memory GUI apps don't fall back to SIGKILL.
+        let allApps = lastScan.groups.filter { $0.kind == .app }
         for h in lastScan.hogs.prefix(2) {
-            if let app = apps.first(where: {
+            if let app = allApps.first(where: {
                 (h.bundlePath != nil && $0.bundlePath == h.bundlePath) ||
                 (h.bundleID != nil && $0.bundleID == h.bundleID)
             }), canQuit(app) {
@@ -501,7 +503,7 @@ final class Monitor: ObservableObject {
             })
             .max(by: { $0.memory < $1.memory }) else { return false }
         if let id = victim.bundleID { autoFreeAttempted[id] = now }
-        quit(victim)
+        quit(victim, logAction: false)
         log("Auto-quit \(victim.name) to free \(fmtBytes(victim.memory))")
         notify(title: "Freed \(fmtBytes(victim.memory))", body: "Memory was critical, so Mac Monitor quit \(victim.name) (you marked it OK to auto-quit).")
         return true
@@ -558,10 +560,10 @@ final class Monitor: ObservableObject {
 
     func canQuit(_ g: ProcGroup) -> Bool { g.kind == .app && !runningApps(g).isEmpty }
 
-    func quit(_ g: ProcGroup) {
+    func quit(_ g: ProcGroup, logAction: Bool = true) {
         guard !Demo.on else { return }
         runningApps(g).forEach { $0.terminate() }
-        log("Quit \(g.name) (\(fmtBytes(g.memory)))")
+        if logAction { log("Quit \(g.name) (\(fmtBytes(g.memory)))") }
         rescanSoon()
     }
 
