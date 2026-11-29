@@ -54,8 +54,9 @@ final class Monitor: ObservableObject {
     private var criticalSince: Date?
     private var lastGuardAction = Date.distantPast
     private var lastAlert = Date.distantPast
-    private var sessionLastBusy: [pid_t: Date] = [:]
-    private var pausing: Set<pid_t> = []
+    private var autoFreeAttempted: [String: Date] = [:]
+    private var sessionLastBusy: [PidKey: Date] = [:]
+    private var pausing: Set<PidKey> = []
     private let launched = Date()
 
     init() {
@@ -111,9 +112,9 @@ final class Monitor: ObservableObject {
         guard !scanning else { return }
         scanning = true
         let scanner = self.scanner
-        queue.async {
+        queue.async { [weak self] in
             let r = scanner.scan()
-            DispatchQueue.main.async { [weak self] in
+            DispatchQueue.main.async {
                 self?.scanning = false
                 self?.apply(r)
             }
@@ -122,7 +123,7 @@ final class Monitor: ObservableObject {
 
     // MARK: - Turning raw groups into rows + advice
 
-    private func apply(_ raw: ScanResult) {
+    private func apply(_ raw: ScanResult, allowAutoActions: Bool = true) {
         lastScanRaw = raw
         let r = Demo.on ? Demo.scan() : raw
         lastScan = r
@@ -134,7 +135,8 @@ final class Monitor: ObservableObject {
         for var g in r.groups {
             switch g.kind {
             case .claudeSession:
-                if g.cpu > Config.sessionBusyCPU || g.runningTask != nil { sessionLastBusy[g.rootPid] = now }
+                let key = PidKey(pid: g.rootPid, startSec: g.rootStartSec)
+                if g.cpu > Config.sessionBusyCPU || g.runningTask != nil { sessionLastBusy[key] = now }
                 let idle = idleTime(g, now: now)
                 let folder = g.name
                 if let title = g.sessionTitle { g.name = title }
@@ -142,7 +144,7 @@ final class Monitor: ObservableObject {
                 if let task = g.runningTask { state = "running \(task)" }
                 else if idle < 120 { state = "active now" }
                 else { state = "last used \(fmtDuration(idle)) ago" }
-                if pausing.contains(g.rootPid) { state = "pausing…" }
+                if pausing.contains(key) { state = "pausing…" }
                 g.detail = g.sessionTitle != nil ? "\(folder) · \(state)" : state
                 if !g.fromDesktop { g.detail = "terminal · " + g.detail }
                 sessions.append(g)
@@ -164,11 +166,9 @@ final class Monitor: ObservableObject {
             case .claudeAll: break
             }
         }
-        let live = Set(sessions.map(\.rootPid))
+        let live = Set(sessions.map { PidKey(pid: $0.rootPid, startSec: $0.rootStartSec) })
         sessionLastBusy = sessionLastBusy.filter { live.contains($0.key) }
         pausing = pausing.intersection(live)
-        autoPause(sessions, now: now)
-        nightlyRestart(sessions, now: now)
 
         if !sessions.isEmpty {
             sessions.sort { $0.memory > $1.memory }
@@ -176,6 +176,7 @@ final class Monitor: ObservableObject {
             all.memory = sessions.reduce(0) { $0 + $1.memory }
             all.cpu = sessions.reduce(0) { $0 + $1.cpu }
             all.pids = sessions.flatMap(\.pids)
+            for s in sessions { all.pidStarts.merge(s.pidStarts) { _, new in new } }
             all.children = sessions
             all.detail = "\(sessions.count) session\(sessions.count == 1 ? "" : "s") · \(roomText(sessions))"
             others.append(all)
@@ -184,6 +185,10 @@ final class Monitor: ObservableObject {
         others = others.filter { Double($0.memory) >= Config.minRowMemory || $0.kind == .claudeAll }
         if let system { others.append(system) }
         rows = others
+        if allowAutoActions && r.hasCPUSample && !Demo.on {
+            autoPause(sessions, now: now)
+            nightlyRestart(sessions, now: now)
+        }
         history.recordApps(others)
         tips = buildTips(sessions: sessions)
     }
@@ -280,10 +285,19 @@ final class Monitor: ObservableObject {
             }
         }
         for h in lastScan.hogs.prefix(2) {
-            let pid = h.pid
-            t.append(Tip(id: "hog\(pid)", icon: "flame.fill", text: "\(h.name) is using \(Int(h.cpu))% CPU.",
-                         actionTitle: "Stop it", confirm: true,
-                         action: { [weak self] in self?.terminate(pids: [pid], label: h.name) }))
+            if let app = apps.first(where: {
+                (h.bundlePath != nil && $0.bundlePath == h.bundlePath) ||
+                (h.bundleID != nil && $0.bundleID == h.bundleID)
+            }), canQuit(app) {
+                t.append(Tip(id: "hog\(h.pid)", icon: "flame.fill", text: "\(app.name) is using \(Int(h.cpu))% CPU.",
+                             actionTitle: "Quit app", confirm: true,
+                             action: { [weak self] in self?.quit(app) }))
+            } else {
+                let target = (h.pid, h.startSec)
+                t.append(Tip(id: "hog\(h.pid)", icon: "flame.fill", text: "\(h.name) is using \(Int(h.cpu))% CPU.",
+                             actionTitle: "Stop it", confirm: true,
+                             action: { [weak self] in self?.terminate(targets: [target], label: h.name) }))
+            }
         }
         if lastScan.spotlightCPU > Config.tipSpotlightCPU {
             t.append(Tip(id: "spotlight", icon: "magnifyingglass",
@@ -306,29 +320,38 @@ final class Monitor: ObservableObject {
         return t.filter { tip in !off.contains(where: { tip.id.hasPrefix($0) }) }
     }
 
-    /// Real "last used": the newest of the conversation's last message, a running task, or CPU activity.
-    private func idleTime(_ g: ProcGroup, now: Date) -> TimeInterval {
-        let baseline = max(launched, g.started ?? launched)
-        var last = sessionLastBusy[g.rootPid] ?? baseline
-        if let a = g.lastActivity { last = max(last == baseline ? a : last, a) }
+    /// Real "last used": never older than when this app launched or when the session started.
+    static func computeIdleTime(now: Date, launched: Date, started: Date?, lastBusy: Date?, lastActivity: Date?) -> TimeInterval {
+        let baseline = max(launched, started ?? launched)
+        var last = max(baseline, lastBusy ?? baseline)
+        if let a = lastActivity { last = max(last, a) }
         return max(0, now.timeIntervalSince(last))
+    }
+
+    private func idleTime(_ g: ProcGroup, now: Date) -> TimeInterval {
+        let key = PidKey(pid: g.rootPid, startSec: g.rootStartSec)
+        return Self.computeIdleTime(now: now, launched: launched, started: g.started,
+                                    lastBusy: sessionLastBusy[key], lastActivity: g.lastActivity)
     }
 
     /// Timer mode: pause sessions unused for N minutes. Smart mode: only when memory is tight, oldest first.
     /// Both keep your most recently used sessions, never touch a session that is running something,
-    /// and never touch terminal sessions (they can't be reopened from the sidebar).
+    /// and never touch terminal sessions unless opted in.
     private func autoPause(_ sessions: [ProcGroup], now: Date) {
-        // Hidden test hook: `--test-autopause=<seconds>:<cwd substring>` only ever acts on sessions whose folder matches.
         var limit = TimeInterval(autoPauseMinutes * 60)
         var candidates = sessions
         var keep = keepRecentSessions
+        var testOverride = false
+        #if DEBUG
         if let arg = CommandLine.arguments.first(where: { $0.hasPrefix("--test-autopause=") }) {
             let parts = arg.dropFirst("--test-autopause=".count).split(separator: ":", maxSplits: 1)
             guard parts.count == 2, let secs = Double(parts[0]) else { return }
-            limit = secs; keep = 0
+            limit = secs; keep = 0; testOverride = true
             candidates = sessions.filter { ($0.cwd ?? "").contains(String(parts[1])) }
-        } else {
-            guard autoPauseEnabled, !Demo.on else { return }
+        }
+        #endif
+        if !testOverride {
+            guard onboarded, autoPauseEnabled, !Demo.on else { return }
             if smartPause {
                 guard mem.health != .healthy else { return }
                 limit = min(limit, 5 * 60)
@@ -336,17 +359,19 @@ final class Monitor: ObservableObject {
         }
         let recent = Set(candidates.sorted { idleTime($0, now: now) < idleTime($1, now: now) }.prefix(keep).map(\.rootPid))
         var idle = candidates.filter {
-            canAutoPause($0) && $0.runningTask == nil && $0.cpu < Config.sessionBusyCPU && !pausing.contains($0.rootPid)
-                && !recent.contains($0.rootPid) && idleTime($0, now: now) >= limit
+            let key = PidKey(pid: $0.rootPid, startSec: $0.rootStartSec)
+            return canAutoPause($0, testOverride: testOverride) && $0.runningTask == nil && $0.cpu < Config.sessionBusyCPU
+                && !pausing.contains(key) && !recent.contains($0.rootPid) && idleTime($0, now: now) >= limit
         }
         .sorted { idleTime($0, now: now) > idleTime($1, now: now) }
-        if smartPause && !CommandLine.arguments.contains(where: { $0.hasPrefix("--test-autopause=") }) { idle = Array(idle.prefix(1)) }
+        if smartPause && !testOverride { idle = Array(idle.prefix(1)) }
         guard !idle.isEmpty else { return }
         for g in idle {
-            pausing.insert(g.rootPid)
-            terminate(pids: g.pids, label: "Claude session “\(g.name)” (unused \(fmtDuration(idleTime(g, now: now))))",
-                      rootFirst: g.rootPid, verb: "Auto-paused")
-            if !g.fromDesktop, let tty = g.tty { tellTerminal(tty, rootPid: g.rootPid) }
+            pausing.insert(PidKey(pid: g.rootPid, startSec: g.rootStartSec))
+            terminate(targets: g.verifiedTargets,
+                      label: "Claude session “\(g.name)” (unused \(fmtDuration(idleTime(g, now: now))))",
+                      rootFirst: (g.rootPid, g.rootStartSec), verb: "Auto-paused")
+            if !g.fromDesktop, let tty = g.tty { tellTerminal(tty, rootPid: g.rootPid, startSec: g.rootStartSec) }
         }
         let freed = idle.reduce(0) { $0 + $1.memory }
         notify(title: "Paused \(idle.count) unused Claude session\(idle.count == 1 ? "" : "s") · freed \(fmtBytes(freed))",
@@ -355,14 +380,14 @@ final class Monitor: ObservableObject {
 
     /// Desktop sessions can always be reopened from the sidebar. Terminal ones only if you opted in, and only when
     /// we know their terminal, so we can tell you there how to resume.
-    private func canAutoPause(_ g: ProcGroup) -> Bool {
-        g.fromDesktop || ((pauseTerminalSessions || CommandLine.arguments.contains { $0.hasPrefix("--test-autopause=") }) && g.tty != nil)
+    private func canAutoPause(_ g: ProcGroup, testOverride: Bool = false) -> Bool {
+        g.fromDesktop || ((pauseTerminalSessions || testOverride) && g.tty != nil)
     }
 
     private func idleSessions(olderThan secs: TimeInterval) -> [ProcGroup] {
         let now = Date()
         return (rows.first { $0.kind == .claudeAll }?.children ?? []).filter {
-            canAutoPause($0) && $0.runningTask == nil && idleTime($0, now: now) >= secs
+            canAutoPause($0) && $0.runningTask == nil && $0.cpu < Config.sessionBusyCPU && idleTime($0, now: now) >= secs
         }
     }
 
@@ -377,15 +402,16 @@ final class Monitor: ObservableObject {
     /// Restart the Claude app while you're away from the Mac, once it has grown big and no session is doing anything.
     /// Its window only shrinks on a restart; sessions are saved and reappear in the sidebar.
     private func nightlyRestart(_ sessions: [ProcGroup], now: Date) {
-        guard nightlyClaudeRestart, !Demo.on,
+        guard onboarded, nightlyClaudeRestart, !Demo.on,
+              lastScan.claudeBinaries == 0 || !sessions.isEmpty,
               userIdleSeconds() >= Config.stepAwayMinutes * 60,
               now.timeIntervalSince(lastNightlyRestart) > Config.claudeRestartCooldown,
               let app = rows.first(where: { $0.bundleID == "com.anthropic.claudefordesktop" }),
               Double(app.memory) > Config.claudeRestartAbove,
               sessions.allSatisfy({ $0.runningTask == nil && $0.cpu < Config.sessionBusyCPU && idleTime($0, now: now) > 600 })
         else { return }
+        guard relaunch(app) else { return }
         lastNightlyRestart = now
-        relaunch(app)
         let text = "Restarted Claude while you were away (it was using \(fmtBytes(app.memory))). Your sessions are saved in the sidebar."
         history.add(text, kind: "action")
         notify(title: "Freed memory while you were away", body: text)
@@ -450,10 +476,17 @@ final class Monitor: ObservableObject {
     /// Quits the biggest app you've marked as OK to auto-quit. Never touches anything unmarked.
     @discardableResult
     private func autoFree() -> Bool {
+        guard !Demo.on else { return false }
+        let now = Date()
+        autoFreeAttempted = autoFreeAttempted.filter { now.timeIntervalSince($0.value) < 300 }
         let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         guard let victim = rows
-            .filter({ $0.kind == .app && expendable.contains($0.bundleID ?? "-") && $0.bundleID != front })
+            .filter({
+                guard $0.kind == .app, let id = $0.bundleID, expendable.contains(id), id != front else { return false }
+                return autoFreeAttempted[id] == nil
+            })
             .max(by: { $0.memory < $1.memory }) else { return false }
+        if let id = victim.bundleID { autoFreeAttempted[id] = now }
         quit(victim)
         log("Auto-quit \(victim.name) to free \(fmtBytes(victim.memory))")
         notify(title: "Freed \(fmtBytes(victim.memory))", body: "Memory was critical, so Mac Monitor quit \(victim.name) (you marked it OK to auto-quit).")
@@ -483,10 +516,12 @@ final class Monitor: ObservableObject {
     }
 
     func handleNotificationAction(_ id: String) {
+        guard !Demo.on else { return }
         switch id {
         case "pause": pauseUnusedNow()
         case "free":
-            for g in rows where g.kind == .app && expendable.contains(g.bundleID ?? "-") { quit(g) }
+            let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            for g in rows where g.kind == .app && expendable.contains(g.bundleID ?? "-") && g.bundleID != front { quit(g) }
         default: break
         }
     }
@@ -510,21 +545,25 @@ final class Monitor: ObservableObject {
     func canQuit(_ g: ProcGroup) -> Bool { g.kind == .app && !runningApps(g).isEmpty }
 
     func quit(_ g: ProcGroup) {
+        guard !Demo.on else { return }
         runningApps(g).forEach { $0.terminate() }
         log("Quit \(g.name) (\(fmtBytes(g.memory)))")
         rescanSoon()
     }
 
     func forceQuit(_ g: ProcGroup) {
+        guard !Demo.on else { return }
         runningApps(g).forEach { $0.forceTerminate() }
         log("Force-quit \(g.name)")
         rescanSoon()
     }
 
     /// Quit + reopen. Long-running Electron/Chrome apps leak; a fresh start often hands back hundreds of MB.
-    func relaunch(_ g: ProcGroup) {
-        guard let path = g.bundlePath else { return }
+    @discardableResult
+    func relaunch(_ g: ProcGroup) -> Bool {
+        guard !Demo.on, let path = g.bundlePath else { return false }
         let apps = runningApps(g)
+        guard !apps.isEmpty else { return false }
         apps.forEach { $0.terminate() }
         log("Relaunching \(g.name) (was \(fmtBytes(g.memory)))")
         Task { @MainActor in
@@ -533,51 +572,67 @@ final class Monitor: ObservableObject {
             }
             let cfg = NSWorkspace.OpenConfiguration()
             cfg.activates = false
-            try? await NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: cfg)
+            _ = try? await NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: cfg)
             self.rescanSoon()
         }
+        return true
     }
 
     func endSession(_ g: ProcGroup) {
-        terminate(pids: g.pids, label: "Claude session “\(g.name)”", rootFirst: g.rootPid, verb: "Paused")
-        if !g.fromDesktop, let tty = g.tty { tellTerminal(tty, rootPid: g.rootPid) }
+        guard !Demo.on else { return }
+        terminate(targets: g.verifiedTargets, label: "Claude session “\(g.name)”",
+                  rootFirst: (g.rootPid, g.rootStartSec), verb: "Paused")
+        if !g.fromDesktop, let tty = g.tty { tellTerminal(tty, rootPid: g.rootPid, startSec: g.rootStartSec) }
     }
 
     /// Once a terminal session has stopped, print in its tab why, and how to pick it back up.
-    private func tellTerminal(_ tty: String, rootPid: pid_t) {
+    private func tellTerminal(_ tty: String, rootPid: pid_t, startSec: UInt64) {
         Task { @MainActor in
-            for _ in 0..<20 where kill(rootPid, 0) == 0 { try? await Task.sleep(nanoseconds: 250_000_000) }
+            for _ in 0..<24 where processMatches(pid: rootPid, startSec: startSec) {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+            guard !processMatches(pid: rootPid, startSec: startSec) else { return }
             let msg = "\r\n\u{23F8}  Paused by Mac Memory Monitor to free memory. Your conversation is saved.\r\n   Resume it with:  claude --continue   (or  claude --resume  to pick one)\r\n"
             if let h = FileHandle(forWritingAtPath: "/dev/\(tty)") {
-                h.write(Data(msg.utf8)); try? h.close()
+                try? h.write(contentsOf: Data(msg.utf8))
+                try? h.close()
             }
         }
     }
 
     func killScript(_ g: ProcGroup) {
-        terminate(pids: g.pids, label: g.name, rootFirst: g.rootPid)
+        guard !Demo.on else { return }
+        terminate(targets: g.verifiedTargets, label: g.name, rootFirst: (g.rootPid, g.rootStartSec))
     }
 
     /// SIGTERM (polite: lets the process save/clean up), then SIGKILL whatever ignored it.
-    func terminate(pids: [pid_t], label: String, rootFirst: pid_t? = nil, verb: String = "Stopped") {
+    /// Re-verifies (pid, startSec, uid) before every signal to prevent PID-reuse races.
+    func terminate(targets: [(pid_t, UInt64)], label: String, rootFirst: (pid_t, UInt64)? = nil, verb: String = "Stopped") {
+        guard !Demo.on else { return }
         let me = getpid()
-        let targets = pids.filter { $0 > 1 && $0 != me }
-        if let r = rootFirst, r > 1 { kill(r, SIGTERM) }
+        let filtered = targets.filter { $0.0 > 1 && $0.0 != me && $0.1 > 0 }
+        if let r = rootFirst, r.0 > 1, r.0 != me, processMatches(pid: r.0, startSec: r.1) {
+            kill(r.0, SIGTERM)
+        }
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
-            targets.filter { kill($0, 0) == 0 }.forEach { kill($0, SIGTERM) }
+            for (pid, startSec) in filtered where processMatches(pid: pid, startSec: startSec) {
+                kill(pid, SIGTERM)
+            }
             try? await Task.sleep(nanoseconds: 3_000_000_000)
-            targets.filter { kill($0, 0) == 0 }.forEach { kill($0, SIGKILL) }
+            for (pid, startSec) in filtered where processMatches(pid: pid, startSec: startSec) {
+                kill(pid, SIGKILL)
+            }
             self.rescanSoon()
         }
         log("\(verb) \(label)")
         rescanSoon()
     }
 
-    /// Re-read settings that other parts of the app cache, and refresh the panel.
+    /// Re-read settings that other parts of the app cache, and refresh the panel without firing auto-actions on stale data.
     func settingsChanged() {
         objectWillChange.send()
-        apply(lastScanRaw)
+        apply(lastScanRaw, allowAutoActions: false)
     }
 
     /// A plain-text report for bug reports. Leaves out anything personal: no session titles, folders or script names.

@@ -36,7 +36,7 @@ enum Config {
     ]
 
     // Claude Code sessions
-    static let autoPauseOnByDefault = true
+    static let autoPauseOnByDefault = false
     static let autoPauseDefaultMinutes = 15
     static let autoPauseChoices = [10, 15, 30, 60]
     static let sessionBusyCPU: Double = 3         // above this = active
@@ -65,8 +65,9 @@ enum Config {
     static let mcpServerCost = 26 * MB            // rough memory per local MCP server process
 
     // Disk screen
-    static let diskScanFolders = ["Downloads", "Movies", "Desktop", "Library/Developer/Xcode/DerivedData",
-                                  "Library/Developer/CoreSimulator/Devices", "Library/Caches"]
+    static let diskTrashableFolders = ["Downloads", "Movies", "Desktop", "Library/Developer/Xcode/DerivedData"]
+    static let diskReadOnlyFolders = ["Library/Developer/CoreSimulator/Devices", "Library/Caches"]
+    static let diskScanFolders = diskTrashableFolders + diskReadOnlyFolders
     static let diskMinItem = 300 * MB
 
     /// Plain-language "what is this?" shown when you hover an app.

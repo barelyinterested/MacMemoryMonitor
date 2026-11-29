@@ -9,15 +9,15 @@ struct SessionInfo {
 }
 
 final class ClaudeSessionLookup {
-    private var pathCache: [pid_t: String] = [:]          // pid → transcript path ("" = not found)
+    private var pathCache: [PidKey: String] = [:]           // (pid, startSec) → transcript path ("" = not found)
     private var titleCache: [String: (Date, String?)] = [:] // path → (mtime when read, title)
     private let projects = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/projects")
 
-    func info(pid: pid_t, cwd: String = "", args: () -> [String]) -> SessionInfo {
+    func info(key: PidKey, cwd: String = "", args: () -> [String]) -> SessionInfo {
         var path: String
-        if let p = pathCache[pid] { path = p } else {
+        if let p = pathCache[key] { path = p } else {
             path = findTranscript(args()) ?? ""
-            pathCache[pid] = path
+            pathCache[key] = path
         }
         // Sessions started in a terminal usually have no id in their arguments: use the newest conversation
         // in their folder. (If two sessions share a folder this can only make one look *more* recently used.)
@@ -26,18 +26,22 @@ final class ClaudeSessionLookup {
         let mtime = attrs[.modificationDate] as? Date
         var info = SessionInfo(lastActivity: mtime, transcriptBytes: (attrs[.size] as? NSNumber)?.uint64Value ?? 0)
         if let cached = titleCache[path], cached.0 == mtime { info.title = cached.1 } else {
-            let t = readTitle(path)
+            let t = Self.readTitle(path)
             titleCache[path] = (mtime ?? .distantPast, t)
             info.title = t
         }
         return info
     }
 
-    func forget(except live: Set<pid_t>) { pathCache = pathCache.filter { live.contains($0.key) } }
+    func forget(except live: Set<PidKey>) {
+        pathCache = pathCache.filter { live.contains($0.key) }
+        let livePaths = Set(pathCache.values.filter { !$0.isEmpty })
+        if titleCache.count > 128 { titleCache = titleCache.filter { livePaths.contains($0.key) } }
+    }
 
-    /// Claude Code stores a folder's conversations in ~/.claude/projects/<path with every non-letter/digit as "-">.
+    /// Claude Code stores a folder's conversations in ~/.claude/projects/<path with every non-ASCII-alnum as "-">.
     private func newestTranscript(in cwd: String) -> String? {
-        let slug = String(cwd.map { $0.isLetter || $0.isNumber ? $0 : "-" })
+        let slug = String(cwd.map { ($0.isASCII && ($0.isLetter || $0.isNumber)) ? $0 : "-" })
         let dir = projects.appendingPathComponent(slug)
         guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey]) else { return nil }
         return files.filter { $0.pathExtension == "jsonl" }
@@ -46,13 +50,19 @@ final class ClaudeSessionLookup {
             .path
     }
 
-    private func findTranscript(_ args: [String]) -> String? {
+    static func extractSessionID(_ args: [String]) -> String? {
         var id: String?
         for (i, a) in args.enumerated() {
             if a.hasPrefix("--resume=") || a.hasPrefix("--session-id=") { id = String(a.split(separator: "=", maxSplits: 1).last ?? "") }
             else if (a == "--resume" || a == "--session-id"), i + 1 < args.count { id = args[i + 1] }
         }
-        guard let id, id.count >= 32,
+        guard let id, id.count >= 32, id.count <= 128,
+              id.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }) else { return nil }
+        return id
+    }
+
+    private func findTranscript(_ args: [String]) -> String? {
+        guard let id = Self.extractSessionID(args),
               let dirs = try? FileManager.default.contentsOfDirectory(at: projects, includingPropertiesForKeys: nil) else { return nil }
         for d in dirs {
             let f = d.appendingPathComponent("\(id).jsonl")
@@ -61,20 +71,30 @@ final class ClaudeSessionLookup {
         return nil
     }
 
-    /// Latest `"customTitle":"…"` near the end of the file (files can be hundreds of MB — only the tail is read).
-    private func readTitle(_ path: String) -> String? {
+    /// Latest top-level `"customTitle"` JSONL entry near the end of the file (only the 512 KB tail is read).
+    static func readTitle(_ path: String) -> String? {
         guard let h = FileHandle(forReadingAtPath: path) else { return nil }
         defer { try? h.close() }
         let size = (try? h.seekToEnd()) ?? 0
         let chunk: UInt64 = 512 * 1024
-        try? h.seek(toOffset: size > chunk ? size - chunk : 0)
+        let truncatedStart = size > chunk
+        try? h.seek(toOffset: truncatedStart ? size - chunk : 0)
         guard let data = try? h.readToEnd() else { return nil }
+        return parseTitle(fromTail: data, dropFirstPartialLine: truncatedStart)
+    }
+
+    static func parseTitle(fromTail data: Data, dropFirstPartialLine: Bool = false) -> String? {
         let text = String(decoding: data, as: UTF8.self)
-        guard let r = text.range(of: "\"customTitle\":\"", options: .backwards) else { return nil }
-        let rest = text[r.upperBound...]
-        guard let end = rest.firstIndex(of: "\"") else { return nil }
-        let title = String(rest[..<end]).trimmingCharacters(in: .whitespaces)
-        return title.isEmpty ? nil : title
+        var lines = text.split(separator: "\n", omittingEmptySubsequences: true)
+        if dropFirstPartialLine, !lines.isEmpty { lines.removeFirst() }
+        for line in lines.reversed() {
+            guard line.contains("\"customTitle\"") else { continue }
+            guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  let raw = obj["customTitle"] as? String else { continue }
+            let title = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !title.isEmpty { return title }
+        }
+        return nil
     }
 }
 

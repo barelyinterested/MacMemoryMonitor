@@ -4,6 +4,13 @@
 #   ./build.sh --package  build a universal (Apple Silicon + Intel) zip in dist/ for releases
 set -euo pipefail
 cd "$(dirname "$0")"
+# macOS 27.2 CLT SDK references SwiftUIMacros.StateMacro which is only bundled in full Xcode.
+# Fall back to MacOSX26.5.sdk when building with CommandLineTools alone and SDKROOT is unset.
+if [[ -z "${SDKROOT:-}" && "$(xcode-select -p 2>/dev/null || true)" == "/Library/Developer/CommandLineTools" ]]; then
+  if [[ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" ]]; then
+    export SDKROOT="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
+  fi
+fi
 NAME="Mac Memory Monitor"
 APP="build/$NAME.app"
 

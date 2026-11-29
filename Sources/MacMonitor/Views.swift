@@ -635,7 +635,7 @@ struct DiskView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             ScreenHeader(title: "Free up disk space", close: close)
-            Text("Swap lives on disk, so a nearly full disk makes lag worse. These are the biggest items in Downloads, Movies, Desktop and developer caches. Removing moves them to the Trash.")
+            Text("Swap lives on disk, so a nearly full disk makes lag worse. Downloads, Movies, Desktop and DerivedData can be moved to Trash; Simulator devices and Library/Caches are shown read-only.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let items {
                 if items.isEmpty { Text("Nothing big found. 👍").font(.callout) }
@@ -645,15 +645,20 @@ struct DiskView: View {
                             HStack {
                                 Image(nsImage: NSWorkspace.shared.icon(forFile: item.url.path)).resizable().frame(width: 20, height: 20)
                                 VStack(alignment: .leading, spacing: 1) {
-                                    Text(item.url.lastPathComponent).font(.callout).lineLimit(1).truncationMode(.middle)
+                                    Text(item.displayName).font(.callout).lineLimit(1).truncationMode(.middle)
                                     Text(item.url.deletingLastPathComponent().path.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
                                         .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                                 }
                                 Spacer()
                                 Text(fmtBytes(item.size)).font(.callout.monospacedDigit())
                                 IconButton(icon: "magnifyingglass", label: "Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
-                                ConfirmButton(title: "Trash") {
-                                    DiskScanner.trash(item) { ok in if ok { trashed.insert(item.id); freed += item.size } }
+                                if item.canTrash {
+                                    ConfirmButton(title: "Trash") {
+                                        DiskScanner.trash(item) { ok in if ok { trashed.insert(item.id); freed += item.size } }
+                                    }
+                                } else {
+                                    Text("View only").font(.caption2).foregroundStyle(.tertiary)
+                                        .help("Shown for size only — manage via Finder or xcrun simctl.")
                                 }
                             }
                             .padding(.vertical, 3)

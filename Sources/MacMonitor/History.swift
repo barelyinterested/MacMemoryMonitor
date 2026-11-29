@@ -107,6 +107,6 @@ final class History {
 
     func save() {
         lastSave = Date()
-        if let d = try? JSONEncoder().encode(Saved(points: points, events: events)) { try? d.write(to: file) }
+        if let d = try? JSONEncoder().encode(Saved(points: points, events: events)) { try? d.write(to: file, options: .atomic) }
     }
 }

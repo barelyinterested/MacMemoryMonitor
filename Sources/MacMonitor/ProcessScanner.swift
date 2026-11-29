@@ -9,6 +9,11 @@ enum GroupKind: Hashable {
     case system          // macOS itself — shown, never acted on
 }
 
+struct PidKey: Hashable {
+    let pid: pid_t
+    let startSec: UInt64
+}
+
 struct ProcGroup: Identifiable {
     let id: String
     var kind: GroupKind
@@ -17,6 +22,7 @@ struct ProcGroup: Identifiable {
     var memory: UInt64 = 0
     var cpu: Double = 0
     var pids: [pid_t] = []
+    var pidStarts: [pid_t: UInt64] = [:]
     var rootPid: pid_t = 0
     var bundlePath: String?
     var bundleID: String?
@@ -28,17 +34,30 @@ struct ProcGroup: Identifiable {
     var sessionTitle: String?      // the title shown in the Claude sidebar
     var lastActivity: Date?        // last message in or out
     var transcriptBytes: UInt64 = 0
-    var tty: String?               // terminal device (e.g. "ttys003") for sessions run in a terminal       // a command/background job the session started after launch → never auto-pause
+    var tty: String?               // terminal device (e.g. "ttys003") for sessions run in a terminal
     var processCount: Int { pids.count }
+
+    var verifiedTargets: [(pid_t, UInt64)] {
+        pids.compactMap { pid in pidStarts[pid].map { (pid, $0) } }
+    }
+    var rootStartSec: UInt64 { pidStarts[rootPid] ?? 0 }
 }
 
-struct Hog { let pid: pid_t; let name: String; let cpu: Double }
+struct Hog {
+    let pid: pid_t
+    let startSec: UInt64
+    let name: String
+    let cpu: Double
+    var bundlePath: String? = nil
+    var bundleID: String? = nil
+}
 
 struct ScanResult {
     var groups: [ProcGroup] = []
     var hogs: [Hog] = []
     var spotlightCPU: Double = 0
     var claudeBinaries = 0      // processes that look like Claude Code, recognised or not
+    var hasCPUSample = false
 }
 
 struct RawProc {
@@ -51,10 +70,16 @@ struct RawProc {
     let cpu: Double
     let start: Date
     var tty: UInt32 = UInt32.max   // controlling terminal device, if any
+    var startSec: UInt64 { UInt64(max(0, Int64(start.timeIntervalSince1970))) }
+    var key: PidKey { PidKey(pid: pid, startSec: startSec) }
 }
 
+#if DEBUG
 /// Test-only override for recognising a Claude Code session (the Claude app kills stray processes at the real paths).
 private let markerOverride = ProcessInfo.processInfo.environment["MACMON_SESSION_MARKER"]
+#else
+private let markerOverride: String? = nil
+#endif
 private let shellNames = Config.shellNames
 private let terminalApps = Config.terminalApps
 private let interpreters = Config.interpreters
@@ -64,11 +89,11 @@ private let interpreters = Config.interpreters
 /// helpers into the thing a person would recognise: an app, a Claude Code session, a script.
 /// Not thread-safe: call from one serial queue.
 final class ProcessScanner {
-    private var prevCPU: [pid_t: UInt64] = [:]
+    private var prevCPU: [PidKey: UInt64] = [:]
     private var prevTime: UInt64 = 0
-    private var argsCache: [pid_t: String] = [:]
-    private var cwdCache: [pid_t: String] = [:]
-    private var bundleIDCache: [String: String] = [:]
+    private var argsCache: [PidKey: String] = [:]
+    private var cwdCache: [PidKey: String] = [:]
+    private var bundleIDCache: [String: String?] = [:]
     private let sessionLookup = ClaudeSessionLookup()
     private let timebase: mach_timebase_info_data_t
     private let myPid = getpid()
@@ -76,8 +101,9 @@ final class ProcessScanner {
     // Where per-process details come from. Real lookups by default; tests swap in fakes.
     var cwdProvider: (pid_t) -> String = { pidCwd($0) }
     var argsProvider: (pid_t) -> [String] = { processArgs($0) }
-    lazy var sessionInfoProvider: (pid_t) -> SessionInfo = { [unowned self] pid in
-        self.sessionLookup.info(pid: pid, cwd: self.cwdCache[pid] ?? "") { processArgs(pid) }
+    var ttyNameProvider: (UInt32) -> String? = { devname(dev_t(bitPattern: $0), S_IFCHR).map { String(cString: $0) } }
+    lazy var sessionInfoProvider: (PidKey) -> SessionInfo = { [unowned self] key in
+        self.sessionLookup.info(key: key, cwd: self.cwdCache[key] ?? "") { processArgs(key.pid) }
     }
 
     init() {
@@ -96,31 +122,36 @@ final class ProcessScanner {
         prevTime = now
 
         var procs: [pid_t: RawProc] = [:]
-        var newCPU: [pid_t: UInt64] = [:]
+        var newCPU: [PidKey: UInt64] = [:]
         for pid in listPids() where pid > 0 {
             var bsd = proc_bsdinfo()
             let r = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, Int32(MemoryLayout<proc_bsdinfo>.size))
             guard r == Int32(MemoryLayout<proc_bsdinfo>.size) else { continue }
             let path = pidPath(pid)
+            let start = Date(timeIntervalSince1970: TimeInterval(bsd.pbi_start_tvsec))
+            let key = PidKey(pid: pid, startSec: bsd.pbi_start_tvsec)
             var footprint: UInt64 = 0
             var cpu = 0.0
             if let ru = rusage(pid) {
                 footprint = ru.ri_phys_footprint
                 let ns = ticksToNs(ru.ri_user_time &+ ru.ri_system_time)
-                newCPU[pid] = ns
-                if dtNs > 0, let prev = prevCPU[pid], ns >= prev {
+                newCPU[key] = ns
+                if dtNs > 0, let prev = prevCPU[key], ns >= prev {
                     cpu = Double(ns - prev) / Double(dtNs) * 100
                 }
             }
             let name = path.isEmpty ? cString(bsd.pbi_name) : (path as NSString).lastPathComponent
             procs[pid] = RawProc(pid: pid, ppid: pid_t(bsd.pbi_ppid), uid: bsd.pbi_uid, name: name, path: path,
-                                 footprint: footprint, cpu: cpu,
-                                 start: Date(timeIntervalSince1970: TimeInterval(bsd.pbi_start_tvsec)), tty: bsd.e_tdev)
+                                 footprint: footprint, cpu: cpu, start: start, tty: bsd.e_tdev)
         }
         prevCPU = newCPU
-        argsCache = argsCache.filter { procs[$0.key] != nil }
-        cwdCache = cwdCache.filter { procs[$0.key] != nil }
-        return group(procs)
+        let liveKeys = Set(procs.values.map(\.key))
+        argsCache = argsCache.filter { liveKeys.contains($0.key) }
+        cwdCache = cwdCache.filter { liveKeys.contains($0.key) }
+        vmOwnerCache = vmOwnerCache.filter { liveKeys.contains($0.key) }
+        var result = group(procs)
+        result.hasCPUSample = dtNs > 0
+        return result
     }
 
     /// Turns a set of processes into the groups shown in the list. Split out from `scan()` so tests
@@ -137,6 +168,7 @@ final class ProcessScanner {
             groups[id]!.memory += p.footprint
             groups[id]!.cpu += p.cpu
             groups[id]!.pids.append(p.pid)
+            groups[id]!.pidStarts[p.pid] = p.startSec
         }
         func addSubtree(_ pid: pid_t, to id: String) {
             var stack = [pid]
@@ -149,24 +181,33 @@ final class ProcessScanner {
 
         // 1. Claude Code sessions (+ every MCP server / tool they spawned).
         let isClaudeCode: (RawProc) -> Bool = { [unowned self] in self.looksLikeClaudeCode($0) }
-        for p in procs.values where isClaudeCode(p) && p.pid != myPid {
-            if let parent = procs[p.ppid], isClaudeCode(parent) { continue } // nested → belongs to parent session
+        func hasClaudeAncestor(_ p: RawProc) -> Bool {
+            var cur = p
+            var seen: Set<pid_t> = [cur.pid]
+            while let parent = procs[cur.ppid], seen.insert(parent.pid).inserted {
+                if isClaudeCode(parent) { return true }
+                cur = parent
+            }
+            return false
+        }
+        for p in procs.values.sorted(by: { $0.pid < $1.pid }) where isClaudeCode(p) && p.pid != myPid {
+            if assigned[p.pid] != nil || hasClaudeAncestor(p) { continue } // nested → belongs to parent session
             let id = "s\(p.pid)"
-            let cwd = cwdCache[p.pid] ?? cwdProvider(p.pid)
-            cwdCache[p.pid] = cwd
+            let cwd = cwdCache[p.key] ?? cwdProvider(p.pid)
+            cwdCache[p.key] = cwd
             let folder = cwd.isEmpty ? "Session \(p.pid)" : (cwd as NSString).lastPathComponent
             groups[id] = ProcGroup(id: id, kind: .claudeSession, name: folder, rootPid: p.pid, started: p.start, cwd: cwd)
             addSubtree(p.pid, to: id)
             // Desktop sessions run as Claude.app → disclaimer → claude; terminal ones have a shell as parent.
             groups[id]!.fromDesktop = (procs[p.ppid]?.path.contains("/Claude.app/") ?? false)
-            if p.tty != UInt32.max, p.tty != 0, let dev = devname(dev_t(bitPattern: p.tty), S_IFCHR) {
-                groups[id]!.tty = String(cString: dev)
+            if p.tty != UInt32.max, p.tty != 0, let dev = ttyNameProvider(p.tty) {
+                groups[id]!.tty = dev
             }
             // MCP servers start with the session; anything started later is real work (a command, a Monitor, a build).
             let late = groups[id]!.pids.compactMap { procs[$0] }
                 .filter { $0.pid != p.pid && $0.start.timeIntervalSince(p.start) > Config.sessionTaskGrace }
             if let task = late.max(by: { $0.start < $1.start }) { groups[id]!.runningTask = task.name }
-            let info = sessionInfoProvider(p.pid)
+            let info = sessionInfoProvider(p.key)
             groups[id]!.sessionTitle = info.title
             groups[id]!.lastActivity = info.lastActivity
             groups[id]!.transcriptBytes = info.transcriptBytes
@@ -178,14 +219,14 @@ final class ProcessScanner {
             // Virtual machines live under /System but are started by apps (e.g. Claude's sandbox VM) and can hold GBs.
             if p.name.hasPrefix("com.apple.Virtualization.VirtualMachine") && p.uid >= 500 {
                 let id = "vm\(p.pid)"
-                let owner = vmOwner(p.pid)
+                let owner = vmOwner(p)
                 groups[id] = ProcGroup(id: id, kind: .script, name: "Virtual machine" + (owner.isEmpty ? "" : " · \(owner)"),
                                        rootPid: p.pid, started: p.start)
                 add(p, to: id)
                 continue
             }
             if isSystem(p) { add(p, to: "system"); continue }
-            if let bundle = outerBundle(p.path), p.path.contains("/Applications/") {
+            if let bundle = outerBundle(p.path) {
                 if groups[bundle] == nil {
                     let display = ((bundle as NSString).lastPathComponent as NSString).deletingPathExtension
                     groups[bundle] = ProcGroup(id: bundle, kind: .app, name: display, bundlePath: bundle,
@@ -216,15 +257,22 @@ final class ProcessScanner {
             addSubtree(root.pid, to: id)
         }
 
-        sessionLookup.forget(except: Set(procs.keys))
-        nodeIsClaude = nodeIsClaude.filter { procs[$0.key] != nil }
+        let liveKeys = Set(procs.values.map(\.key))
+        sessionLookup.forget(except: liveKeys)
+        nodeIsClaude = nodeIsClaude.filter { liveKeys.contains($0.key) }
+        vmOwnerCache = vmOwnerCache.filter { liveKeys.contains($0.key) }
         var result = ScanResult()
         result.groups = groups.values.filter { $0.memory > 0 || $0.kind == .claudeSession }
         result.hogs = procs.values
             .filter { $0.cpu > Config.tipCPUHog && $0.pid != myPid && !isSystem($0) }
             .sorted { $0.cpu > $1.cpu }
             .prefix(3)
-            .map { Hog(pid: $0.pid, name: describe($0), cpu: $0.cpu) }
+            .map { p in
+                let owner = assigned[p.pid].flatMap { groups[$0] }
+                let appOwner = owner?.kind == .app ? owner : nil
+                return Hog(pid: p.pid, startSec: p.startSec, name: appOwner?.name ?? describe(p), cpu: p.cpu,
+                           bundlePath: appOwner?.bundlePath, bundleID: appOwner?.bundleID)
+            }
         result.claudeBinaries = procs.values.filter { looksLikeClaudeCode($0) }.count
         result.spotlightCPU = procs.values
             .filter { $0.name.hasPrefix("mds") || $0.name.hasPrefix("mdworker") || $0.name == "corespotlightd" }
@@ -234,7 +282,7 @@ final class ProcessScanner {
 
     // MARK: helpers
 
-    private var nodeIsClaude: [pid_t: Bool] = [:]
+    private var nodeIsClaude: [PidKey: Bool] = [:]
 
     /// Every way Claude Code runs: bundled with the desktop app (…/claude-code/…/claude), the native installer
     /// (~/.local/share/claude/versions/<version>), Homebrew, or npm (node …/@anthropic-ai/claude-code/cli.js).
@@ -243,9 +291,9 @@ final class ProcessScanner {
         if p.name == "claude" && p.path.contains("claude") { return true }
         if p.path.contains("/.local/share/claude/versions/") { return true }
         if p.name == "node" {
-            if let known = nodeIsClaude[p.pid] { return known }
+            if let known = nodeIsClaude[p.key] { return known }
             let yes = argsProvider(p.pid).dropFirst().contains { $0.contains("claude-code/cli") }
-            nodeIsClaude[p.pid] = yes
+            nodeIsClaude[p.key] = yes
             return yes
         }
         return false
@@ -266,8 +314,8 @@ final class ProcessScanner {
 
     private func describe(_ p: RawProc) -> String {
         guard interpreters.contains(p.name) else { return p.name }
-        let script = argsCache[p.pid] ?? scriptArg(p.pid)
-        argsCache[p.pid] = script
+        let script = argsCache[p.key] ?? scriptArg(p.pid)
+        argsCache[p.key] = script
         return script.isEmpty ? p.name : "\(p.name) · \(script)"
     }
 
@@ -282,32 +330,44 @@ final class ProcessScanner {
         return ""
     }
 
-    private var vmOwnerCache: [pid_t: String] = [:]
+    private var vmOwnerCache: [PidKey: String] = [:]
     /// Best guess at which app a VM belongs to, from the disk images it has open.
-    private func vmOwner(_ pid: pid_t) -> String {
-        if let c = vmOwnerCache[pid] { return c }
+    private func vmOwner(_ proc: RawProc) -> String {
+        if let c = vmOwnerCache[proc.key] { return c }
         var owner = ""
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-        p.arguments = ["-Fn", "-p", "\(pid)"]
+        p.arguments = ["-n", "-P", "-w", "-Fn", "-p", "\(proc.pid)"]
         let pipe = Pipe(); p.standardOutput = pipe; p.standardError = FileHandle.nullDevice
         if (try? p.run()) != nil {
+            let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2, execute: killer)
             let out = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
             p.waitUntilExit()
+            killer.cancel()
             if out.contains("/Claude.app/") || out.contains("Application Support/Claude") { owner = "Claude sandbox" }
             else if out.contains("Docker") { owner = "Docker" }
             else if out.contains("UTM") { owner = "UTM" }
         }
-        vmOwnerCache[pid] = owner
+        vmOwnerCache[proc.key] = owner
         return owner
     }
 
-    private func bundleID(_ bundle: String) -> String? {
-        if let c = bundleIDCache[bundle] { return c }
+    func bundleID(_ bundle: String) -> String? {
+        if let cached = bundleIDCache[bundle] { return cached }
         let id = Bundle(path: bundle)?.bundleIdentifier
-        bundleIDCache[bundle] = id ?? ""
+        bundleIDCache[bundle] = id
         return id
     }
+}
+
+/// Verifies that `pid` is still the exact same process (matching start timestamp and owned by current user).
+func processMatches(pid: pid_t, startSec: UInt64, expectedUid: uid_t = getuid()) -> Bool {
+    guard pid > 1, startSec > 0 else { return false }
+    var bsd = proc_bsdinfo()
+    let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+    guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, size) == size else { return false }
+    return bsd.pbi_uid == expectedUid && bsd.pbi_start_tvsec == startSec
 }
 
 // MARK: - libproc wrappers

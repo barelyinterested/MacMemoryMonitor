@@ -6,13 +6,19 @@ enum Updates {
     static let repo = "ryan-helou/MacMemoryMonitor"
     static var current: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0" }
 
+    static func isValidReleaseURL(_ url: URL) -> Bool {
+        url.scheme == "https" && url.host == "github.com" && url.path.hasPrefix("/\(repo)/")
+    }
+
     static func check(_ done: @escaping (_ latest: String?, _ url: URL?) -> Void) {
         let api = URL(string: "https://api.github.com/repos/\(repo)/releases/latest")!
         URLSession.shared.dataTask(with: api) { data, _, _ in
             var tag: String?, link: URL?
             if let data, let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 tag = (j["tag_name"] as? String).map { $0.hasPrefix("v") ? String($0.dropFirst()) : $0 }
-                link = (j["html_url"] as? String).flatMap(URL.init(string:))
+                if let raw = j["html_url"] as? String, let parsed = URL(string: raw), isValidReleaseURL(parsed) {
+                    link = parsed
+                }
             }
             DispatchQueue.main.async { done(tag, link) }
         }.resume()
