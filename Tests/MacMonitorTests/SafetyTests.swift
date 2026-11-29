@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import MacMonitor
 
+/// Regression tests for the Phase 1 safety and correctness fixes.
 struct SafetyTests {
     private let mb: UInt64 = 1_048_576
     private let t0 = Date(timeIntervalSince1970: 1_800_000_000)
@@ -12,10 +13,14 @@ struct SafetyTests {
                 footprint: m * mb, cpu: cpu, start: t0.addingTimeInterval(secs))
     }
 
+    /// Proves auto-pause starts disabled so the app never kills sessions on first launch before opt-in.
     @Test func autoPauseIsOffByDefault() {
         #expect(!Config.autoPauseOnByDefault)
     }
 
+    /// Proves an older JSONL transcript `mtime` cannot make a session look idle before app launch
+    /// or before the session started (e.g. right after reopening an old conversation with `--resume`),
+    /// while normal idle duration still accrues once the app has observed the session running.
     @Test @MainActor func idleTimeNeverPredatesLaunchOrSessionStart() {
         let launched = t0
         let nowFirstScan = t0.addingTimeInterval(1)
@@ -42,6 +47,8 @@ struct SafetyTests {
         #expect(abs(idleNormal - 1200) < 0.01)
     }
 
+    /// Proves a nested `claude → zsh → claude` subtree collapses into one session instead of
+    /// non-deterministically creating a phantom 0-PID / 0-byte `.claudeSession` row.
     @Test func nestedClaudeViaShellCreatesNoPhantomSession() {
         let s = ProcessScanner()
         s.cwdProvider = { _ in "/Users/test/repo" }
@@ -59,6 +66,8 @@ struct SafetyTests {
         #expect(sessions.first?.memory == 305 * mb)
     }
 
+    /// Proves `.app` bundles launched from outside `/Applications/` (e.g. `~/Downloads`) are still
+    /// classified as `.app` so they receive graceful Apple-Event quits instead of `.script` SIGKILLs.
     @Test func appOutsideApplicationsFolderIsGroupedAsApp() {
         let s = ProcessScanner()
         let procs = [
@@ -72,6 +81,7 @@ struct SafetyTests {
         #expect(!groups.contains { $0.kind == .script })
     }
 
+    /// Proves missing bundle IDs stay cached as `nil` rather than returning `""` on the second lookup.
     @Test func bundleIDCacheReturnsNilRepeatedlyForMissingBundle() {
         let s = ProcessScanner()
         let missing = "/nonexistent/Fake.app"
@@ -79,6 +89,8 @@ struct SafetyTests {
         #expect(s.bundleID(missing) == nil)
     }
 
+    /// Proves a high-CPU GUI app process carries its owning `.app` bundle path on `Hog`, allowing
+    /// the CPU-hog tip to quit it politely instead of sending raw SIGTERM → SIGKILL.
     @Test func cpuHogBelongingToAppCarriesBundlePath() {
         let s = ProcessScanner()
         let procs = [
@@ -90,6 +102,8 @@ struct SafetyTests {
         #expect(result.hogs.first?.name == "Xcode")
     }
 
+    /// Proves JSONL line parsing ignores `"customTitle":"..."` inside assistant message text so
+    /// conversation content cannot spoof the displayed session title.
     @Test func claudeTitleParserIgnoresMessageContentSpoofing() {
         let jsonl = """
         {"type":"custom-title","customTitle":"Real Title"}
@@ -99,6 +113,8 @@ struct SafetyTests {
         #expect(title == "Real Title")
     }
 
+    /// Proves `--resume` / `--session-id` argument extraction rejects path traversal (`../`) and
+    /// short/malformed strings while still accepting genuine UUID session IDs.
     @Test func claudeSessionIDRejectsPathTraversal() {
         #expect(ClaudeSessionLookup.extractSessionID(["claude", "--resume=../../../../../../../../etc/passwd123456"]) == nil)
         #expect(ClaudeSessionLookup.extractSessionID(["claude", "--resume", "too-short"]) == nil)
@@ -106,6 +122,8 @@ struct SafetyTests {
         #expect(ClaudeSessionLookup.extractSessionID(["claude", "--resume=\(valid)"]) == valid)
     }
 
+    /// Proves update-check release URLs are pinned to HTTPS on this GitHub repo (blocking `file://`,
+    /// plaintext `http://`, and arbitrary third-party hosts before `NSWorkspace.shared.open`).
     @Test func releaseURLValidation() {
         #expect(Updates.isValidReleaseURL(URL(string: "https://github.com/ryan-helou/MacMemoryMonitor/releases/tag/v1.5.0")!))
         #expect(!Updates.isValidReleaseURL(URL(string: "file:///Applications/Calculator.app")!))
@@ -113,6 +131,8 @@ struct SafetyTests {
         #expect(!Updates.isValidReleaseURL(URL(string: "https://evil.example/ryan-helou/MacMemoryMonitor/releases")!))
     }
 
+    /// Proves `CoreSimulator/Devices` and `Library/Caches` are kept read-only (never trashable)
+    /// while remaining visible for disk-size reporting.
     @Test func diskReadOnlyFoldersExcludedFromTrash() {
         #expect(!Config.diskTrashableFolders.contains("Library/Developer/CoreSimulator/Devices"))
         #expect(!Config.diskTrashableFolders.contains("Library/Caches"))
@@ -120,6 +140,8 @@ struct SafetyTests {
         #expect(Config.diskReadOnlyFolders.contains("Library/Caches"))
     }
 
+    /// Proves `processMatches` refuses PID <= 1, zero start timestamps, and mismatched start times
+    /// so `terminate()` cannot signal a recycled PID belonging to a different process.
     @Test func processMatchesRejectsInvalidAndMismatchedStartTime() {
         #expect(!processMatches(pid: 1, startSec: 1))
         #expect(!processMatches(pid: getpid(), startSec: 0))

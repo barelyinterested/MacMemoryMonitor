@@ -50,6 +50,8 @@ final class ClaudeSessionLookup {
             .path
     }
 
+    /// Extracts `--resume` / `--session-id` from process argv and rejects path-traversal characters
+    /// (`/`, `..`, etc.) before the ID is interpolated into `~/.claude/projects/*/<id>.jsonl`.
     static func extractSessionID(_ args: [String]) -> String? {
         var id: String?
         for (i, a) in args.enumerated() {
@@ -83,6 +85,10 @@ final class ClaudeSessionLookup {
         return parseTitle(fromTail: data, dropFirstPartialLine: truncatedStart)
     }
 
+    /// Parses each JSONL line rather than doing a raw substring search for `"customTitle":"`:
+    /// raw substring matching would be spoofed whenever conversation text or code blocks mention
+    /// `"customTitle":"..."`. Drops the first line when seeking mid-file (`dropFirstPartialLine`)
+    /// because a 512 KB tail offset usually lands inside an incomplete JSON line.
     static func parseTitle(fromTail data: Data, dropFirstPartialLine: Bool = false) -> String? {
         let text = String(decoding: data, as: UTF8.self)
         var lines = text.split(separator: "\n", omittingEmptySubsequences: true)

@@ -36,6 +36,7 @@ enum Config {
     ]
 
     // Claude Code sessions
+    // Off by default so the app never kills background sessions on first launch before the user opts in.
     static let autoPauseOnByDefault = false
     static let autoPauseDefaultMinutes = 15
     static let autoPauseChoices = [10, 15, 30, 60]
@@ -65,6 +66,9 @@ enum Config {
     static let mcpServerCost = 26 * MB            // rough memory per local MCP server process
 
     // Disk screen
+    // CoreSimulator/Devices and Library/Caches are kept read-only (size visibility only): trashing simulator
+    // UUID directories behind CoreSimulatorService's back can desync Xcode, and trashing active app caches
+    // can crash running apps or wipe large downloaded toolchains/models.
     static let diskTrashableFolders = ["Downloads", "Movies", "Desktop", "Library/Developer/Xcode/DerivedData"]
     static let diskReadOnlyFolders = ["Library/Developer/CoreSimulator/Devices", "Library/Caches"]
     static let diskScanFolders = diskTrashableFolders + diskReadOnlyFolders

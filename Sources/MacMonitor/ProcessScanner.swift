@@ -9,6 +9,10 @@ enum GroupKind: Hashable {
     case system          // macOS itself — shown, never acted on
 }
 
+/// Composite process identity (`pid` + kernel start timestamp).
+/// Keying per-process caches by `PidKey` rather than bare `pid_t` prevents stale args, cwd,
+/// CPU deltas, or Claude-session classifications from leaking onto an unrelated process if
+/// the OS recycles a PID between 16–30s background scans.
 struct PidKey: Hashable {
     let pid: pid_t
     let startSec: UInt64
@@ -76,6 +80,7 @@ struct RawProc {
 
 #if DEBUG
 /// Test-only override for recognising a Claude Code session (the Claude app kills stray processes at the real paths).
+/// Compiled out of release builds so environment variables cannot hijack Claude session detection in production.
 private let markerOverride = ProcessInfo.processInfo.environment["MACMON_SESSION_MARKER"]
 #else
 private let markerOverride: String? = nil
@@ -180,6 +185,9 @@ final class ProcessScanner {
         }
 
         // 1. Claude Code sessions (+ every MCP server / tool they spawned).
+        // Walk full ancestor chain (not just immediate ppid) and iterate sorted by PID: without this,
+        // a nested `claude → zsh → claude` visited in hash-randomized dictionary order could create
+        // a phantom 0-PID / 0-byte `.claudeSession` row after the outer session already claimed the subtree.
         let isClaudeCode: (RawProc) -> Bool = { [unowned self] in self.looksLikeClaudeCode($0) }
         func hasClaudeAncestor(_ p: RawProc) -> Bool {
             var cur = p
@@ -226,6 +234,9 @@ final class ProcessScanner {
                 continue
             }
             if isSystem(p) { add(p, to: "system"); continue }
+            // Match any non-system .app bundle, not just `/Applications/`: apps run from ~/Downloads,
+            // Homebrew Caskroom, or Xcode DerivedData would otherwise fall into `.script` and be
+            // killed with SIGTERM→SIGKILL instead of graceful NSRunningApplication.terminate().
             if let bundle = outerBundle(p.path) {
                 if groups[bundle] == nil {
                     let display = ((bundle as NSString).lastPathComponent as NSString).deletingPathExtension
@@ -332,6 +343,8 @@ final class ProcessScanner {
 
     private var vmOwnerCache: [PidKey: String] = [:]
     /// Best guess at which app a VM belongs to, from the disk images it has open.
+    /// `-n -P` disables reverse DNS / port-name lookups (`-Fn` alone only selects field output), and the 2s
+    /// timeout ensures a stalled network/FUSE mount cannot hang `lsof` and wedge the serial scan queue forever.
     private func vmOwner(_ proc: RawProc) -> String {
         if let c = vmOwnerCache[proc.key] { return c }
         var owner = ""
@@ -353,6 +366,8 @@ final class ProcessScanner {
         return owner
     }
 
+    /// Cached as `[String: String?]` (optional value) so bundles with no CFBundleIdentifier keep
+    /// returning `nil` on subsequent scans rather than returning `""` and colliding in sets.
     func bundleID(_ bundle: String) -> String? {
         if let cached = bundleIDCache[bundle] { return cached }
         let id = Bundle(path: bundle)?.bundleIdentifier
@@ -361,7 +376,8 @@ final class ProcessScanner {
     }
 }
 
-/// Verifies that `pid` is still the exact same process (matching start timestamp and owned by current user).
+/// Verifies that `pid` is still the exact same process (matching kernel start timestamp and owned
+/// by the current user). Used right before every `kill()` so a recycled PID cannot be signaled by mistake.
 func processMatches(pid: pid_t, startSec: UInt64, expectedUid: uid_t = getuid()) -> Bool {
     guard pid > 1, startSec > 0 else { return false }
     var bsd = proc_bsdinfo()

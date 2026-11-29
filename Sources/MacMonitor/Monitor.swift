@@ -185,6 +185,8 @@ final class Monitor: ObservableObject {
         others = others.filter { Double($0.memory) >= Config.minRowMemory || $0.kind == .claudeAll }
         if let system { others.append(system) }
         rows = others
+        // Run automatic actions only after `rows` is updated, never on scan #1 (`hasCPUSample == false`,
+        // where every process reports 0% CPU because no delta exists yet), and never from `settingsChanged()`.
         if allowAutoActions && r.hasCPUSample && !Demo.on {
             autoPause(sessions, now: now)
             nightlyRestart(sessions, now: now)
@@ -284,6 +286,8 @@ final class Monitor: ObservableObject {
                              text: "\(webApps.map(\.name).joined(separator: ", ")) each run a full browser engine (\(fmtBytes(webApps.reduce(0) { $0 + $1.memory })) together). Quit the ones you aren't using."))
             }
         }
+        // Route GUI app CPU hogs through polite NSRunningApplication.terminate() so macOS can show
+        // unsaved-document Save prompts, instead of hitting a GUI app with raw SIGTERM → SIGKILL.
         for h in lastScan.hogs.prefix(2) {
             if let app = apps.first(where: {
                 (h.bundlePath != nil && $0.bundlePath == h.bundlePath) ||
@@ -320,7 +324,10 @@ final class Monitor: ObservableObject {
         return t.filter { tip in !off.contains(where: { tip.id.hasPrefix($0) }) }
     }
 
-    /// Real "last used": never older than when this app launched or when the session started.
+    /// Real "last used" time, floored at `max(launched, started)`.
+    /// Without this floor, an older JSONL transcript `mtime` would override `launched` and `started`,
+    /// causing auto-pause to immediately kill existing sessions on first launch or freshly reopened
+    /// conversations (`--resume <old-id>`) before the user sends a message.
     static func computeIdleTime(now: Date, launched: Date, started: Date?, lastBusy: Date?, lastActivity: Date?) -> TimeInterval {
         let baseline = max(launched, started ?? launched)
         var last = max(baseline, lastBusy ?? baseline)
@@ -343,6 +350,8 @@ final class Monitor: ObservableObject {
         var keep = keepRecentSessions
         var testOverride = false
         #if DEBUG
+        // Compiled out of release builds so undocumented CLI args cannot bypass autoPauseEnabled,
+        // keepRecentSessions, or pauseTerminalSessions in production.
         if let arg = CommandLine.arguments.first(where: { $0.hasPrefix("--test-autopause=") }) {
             let parts = arg.dropFirst("--test-autopause=".count).split(separator: ":", maxSplits: 1)
             guard parts.count == 2, let secs = Double(parts[0]) else { return }
@@ -351,6 +360,7 @@ final class Monitor: ObservableObject {
         }
         #endif
         if !testOverride {
+            // Require `onboarded` so auto-pause can never act before the user finishes first-run setup.
             guard onboarded, autoPauseEnabled, !Demo.on else { return }
             if smartPause {
                 guard mem.health != .healthy else { return }
@@ -403,6 +413,8 @@ final class Monitor: ObservableObject {
     /// Its window only shrinks on a restart; sessions are saved and reappear in the sidebar.
     private func nightlyRestart(_ sessions: [ProcGroup], now: Date) {
         guard onboarded, nightlyClaudeRestart, !Demo.on,
+              // If Claude binaries are running but none were recognised as sessions (e.g. after a Claude layout change),
+              // `sessions.allSatisfy(...)` would be vacuously true — bail out rather than restarting over active work.
               lastScan.claudeBinaries == 0 || !sessions.isEmpty,
               userIdleSeconds() >= Config.stepAwayMinutes * 60,
               now.timeIntervalSince(lastNightlyRestart) > Config.claudeRestartCooldown,
@@ -474,6 +486,8 @@ final class Monitor: ObservableObject {
     }
 
     /// Quits the biggest app you've marked as OK to auto-quit. Never touches anything unmarked.
+    /// Tracks recently-attempted apps for 5 minutes so an app that blocks quit with an unsaved-document
+    /// dialog doesn't wedge auto-free into retrying the same app forever instead of moving to the next one.
     @discardableResult
     private func autoFree() -> Bool {
         guard !Demo.on else { return false }
@@ -586,6 +600,9 @@ final class Monitor: ObservableObject {
     }
 
     /// Once a terminal session has stopped, print in its tab why, and how to pick it back up.
+    /// Waits up to 6s (longer than `terminate()`'s 4.5s SIGTERM→SIGKILL sequence), confirms the exact
+    /// process exited before writing, and uses Swift's `write(contentsOf:)` instead of the deprecated
+    /// ObjC `write(_:)` which throws an uncaught NSException if the PTY closed or was revoked.
     private func tellTerminal(_ tty: String, rootPid: pid_t, startSec: UInt64) {
         Task { @MainActor in
             for _ in 0..<24 where processMatches(pid: rootPid, startSec: startSec) {
@@ -606,7 +623,9 @@ final class Monitor: ObservableObject {
     }
 
     /// SIGTERM (polite: lets the process save/clean up), then SIGKILL whatever ignored it.
-    /// Re-verifies (pid, startSec, uid) before every signal to prevent PID-reuse races.
+    /// Scans can be up to 30s old and this sequence sleeps 4.5s total; without re-verifying
+    /// `(pid, startSec, uid)` before every signal, a PID that exited and got recycled by the OS
+    /// would cause SIGTERM/SIGKILL to hit an unrelated user process.
     func terminate(targets: [(pid_t, UInt64)], label: String, rootFirst: (pid_t, UInt64)? = nil, verb: String = "Stopped") {
         guard !Demo.on else { return }
         let me = getpid()

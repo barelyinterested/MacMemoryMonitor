@@ -5,6 +5,8 @@ struct DiskItem: Identifiable {
     let size: UInt64
     var canTrash: Bool = true
     var displayName: String {
+        // CoreSimulator device directories are opaque UUIDs; read `device.plist` (read-only) so the Disk
+        // screen shows a human-readable simulator name instead of a bare UUID.
         if url.path.contains("/Library/Developer/CoreSimulator/Devices/") {
             let plist = url.appendingPathComponent("device.plist")
             if let data = try? Data(contentsOf: plist),

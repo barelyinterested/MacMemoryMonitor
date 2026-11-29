@@ -6,6 +6,8 @@ enum Updates {
     static let repo = "ryan-helou/MacMemoryMonitor"
     static var current: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0" }
 
+    /// Pins release links to HTTPS on this repository's GitHub path so a tampered or unexpected
+    /// `html_url` in the API JSON can never be passed to `NSWorkspace.shared.open` (e.g. `file://`).
     static func isValidReleaseURL(_ url: URL) -> Bool {
         url.scheme == "https" && url.host == "github.com" && url.path.hasPrefix("/\(repo)/")
     }
