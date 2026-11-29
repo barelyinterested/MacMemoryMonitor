@@ -30,6 +30,8 @@ struct ProcGroup: Identifiable {
     var rootPid: pid_t = 0
     var bundlePath: String?
     var bundleID: String?
+    var execPath: String?
+    var scriptIdentity: String?
     var started: Date?
     var cwd: String?
     var children: [ProcGroup] = []
@@ -54,6 +56,8 @@ struct Hog {
     let cpu: Double
     var bundlePath: String? = nil
     var bundleID: String? = nil
+    var execPath: String = ""
+    var scriptIdentity: String = ""
 }
 
 struct ScanResult {
@@ -264,7 +268,11 @@ final class ProcessScanner {
                 continue
             }
             let id = "p\(root.pid)"
-            groups[id] = ProcGroup(id: id, kind: .script, name: describe(root), rootPid: root.pid, started: root.start)
+            let script = interpreters.contains(root.name) ? (argsCache[root.key] ?? scriptArg(root.pid)) : ""
+            if interpreters.contains(root.name) { argsCache[root.key] = script }
+            groups[id] = ProcGroup(id: id, kind: .script, name: describe(root), rootPid: root.pid,
+                                   execPath: root.path.isEmpty ? nil : root.path,
+                                   scriptIdentity: script.isEmpty ? nil : script, started: root.start)
             addSubtree(root.pid, to: id)
         }
 
@@ -281,8 +289,11 @@ final class ProcessScanner {
             .map { p in
                 let owner = assigned[p.pid].flatMap { groups[$0] }
                 let appOwner = owner?.kind == .app ? owner : nil
+                let script = interpreters.contains(p.name) ? (argsCache[p.key] ?? scriptArg(p.pid)) : ""
+                if interpreters.contains(p.name) { argsCache[p.key] = script }
                 return Hog(pid: p.pid, startSec: p.startSec, name: appOwner?.name ?? describe(p), cpu: p.cpu,
-                           bundlePath: appOwner?.bundlePath, bundleID: appOwner?.bundleID)
+                           bundlePath: appOwner?.bundlePath, bundleID: appOwner?.bundleID,
+                           execPath: p.path, scriptIdentity: script)
             }
         result.claudeBinaries = procs.values.filter { looksLikeClaudeCode($0) }.count
         result.spotlightCPU = procs.values

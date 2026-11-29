@@ -21,6 +21,12 @@ final class Monitor: ObservableObject {
     @Published private(set) var actionLog: [String] = []
     @Published private(set) var updateAvailable: (String, URL)?
     @Published var updateStatus: String?
+    @Published private(set) var permissionRules: [PermissionRule] = []
+    @Published private(set) var pendingAction: PendingAction?
+    @Published private(set) var pendingCount = 0
+    @Published var permissionBanner: String?
+    let permissions: PermissionStore
+    private var pendingQueue: [PendingAction] = []
     /// Also pause Claude Code sessions running in a terminal (they print how to resume in their tab).
     @Published var pauseTerminalSessions: Bool { didSet { UserDefaults.standard.set(pauseTerminalSessions, forKey: "pauseTerminalSessions") } }
     @Published var smartPause: Bool { didSet { UserDefaults.standard.set(smartPause, forKey: "smartPause") } }
@@ -41,7 +47,16 @@ final class Monitor: ObservableObject {
     @Published var autoPauseEnabled: Bool { didSet { UserDefaults.standard.set(autoPauseEnabled, forKey: "autoPauseEnabled") } }
     @Published var autoPauseMinutes: Int { didSet { UserDefaults.standard.set(autoPauseMinutes, forKey: "autoPauseMinutes") } }
 
-    var visible = false { didSet { if visible && !oldValue { scanNow() } } }
+    var visible = false {
+        didSet {
+            if visible && !oldValue { scanNow() }
+            if !visible && oldValue {
+                pendingQueue.removeAll()
+                syncPending()
+                permissionBanner = nil
+            }
+        }
+    }
 
     private let sampler = SystemSampler()
     private let scanner = ProcessScanner()
@@ -59,7 +74,8 @@ final class Monitor: ObservableObject {
     private var pausing: Set<PidKey> = []
     private let launched = Date()
 
-    init() {
+    init(permissions: PermissionStore? = nil) {
+        self.permissions = permissions ?? PermissionStore(persist: !Demo.on)
         let d = UserDefaults.standard
         guardEnabled = d.bool(forKey: "guardEnabled")
         expendable = Set(d.stringArray(forKey: "expendable") ?? [])
@@ -73,6 +89,11 @@ final class Monitor: ObservableObject {
         updateCheckDays = d.object(forKey: "updateCheckDays") as? Int ?? (d.bool(forKey: "weeklyUpdateCheck") ? 7 : 0)
         menuBarStyle = d.string(forKey: "menuBarStyle") ?? "percent"
         onboarded = d.bool(forKey: "onboarded")
+        permissionRules = self.permissions.allRules()
+        // Keep expendable reconciled: any bundleID set to Never must not remain in expendable.
+        for rule in permissionRules where rule.policy == .never {
+            if let id = rule.bundleID { expendable.remove(id) }
+        }
     }
 
     func start() {
@@ -228,8 +249,8 @@ final class Monitor: ObservableObject {
             let g = rows.first { $0.id == leak.id }
             var tip = Tip(id: "leak\(leak.id)", icon: "chart.line.uptrend.xyaxis",
                           text: "\(leak.name) grew by \(fmtBytes(leak.growth)) over \(String(format: "%.0f", leak.hours)) hours and keeps climbing. Restarting it gives that back.")
-            if let g, canQuit(g) {
-                tip.actionTitle = "Restart"; tip.confirm = true
+            if let g, canQuit(g), permissionPolicy(for: g) != .never {
+                tip.actionTitle = "Restart"
                 tip.action = { [weak self] in self?.relaunch(g) }
             }
             t.append(tip)
@@ -238,9 +259,9 @@ final class Monitor: ObservableObject {
             let total = sessions.reduce(0) { $0 + $1.memory }
             var tip = Tip(id: "claude", icon: "sparkles",
                           text: "\(sessions.count) Claude Code sessions are open (\(fmtBytes(total))), \(roomText(sessions)). Pausing one keeps its conversation — reopen it from the Claude sidebar.")
-            let idle = idleSessions(olderThan: 3600)
+            let idle = idleSessions(olderThan: 3600).filter { permissionPolicy(for: $0) != .never }
             if !idle.isEmpty {
-                tip.actionTitle = "Pause \(idle.count) unused 1h+"; tip.confirm = true
+                tip.actionTitle = "Pause \(idle.count) unused 1h+"
                 tip.action = { [weak self] in idle.forEach { self?.endSession($0) } }
             }
             t.append(tip)
@@ -271,13 +292,14 @@ final class Monitor: ObservableObject {
                          }))
         }
         let unused = Config.unusedAppHours <= 0 ? [] : apps.filter {
-            guard let id = $0.bundleID, Double($0.memory) >= Config.unusedAppMinMemory, canQuit($0) else { return false }
+            guard let id = $0.bundleID, Double($0.memory) >= Config.unusedAppMinMemory, canQuit($0),
+                  permissionPolicy(for: $0) != .never else { return false }
             return now.timeIntervalSince(lastFront[id] ?? launched) >= Config.unusedAppHours * 3600
         }
         if !unused.isEmpty {
             t.append(Tip(id: "unused", icon: "moon.zzz",
                          text: "\(unused.map(\.name).joined(separator: ", ")) \(unused.count == 1 ? "hasn't" : "haven't") been used in \(Int(Config.unusedAppHours))+ hours (\(fmtBytes(unused.reduce(0) { $0 + $1.memory }))).",
-                         actionTitle: "Quit \(unused.count == 1 ? "it" : "them")", confirm: true,
+                         actionTitle: "Quit \(unused.count == 1 ? "it" : "them")",
                          action: { [weak self] in unused.forEach { self?.quit($0) } }))
         } else {
             let webApps = apps.filter { Config.webAppBundleIDs.contains($0.bundleID ?? "") }
@@ -296,13 +318,14 @@ final class Monitor: ObservableObject {
                 (h.bundleID != nil && $0.bundleID == h.bundleID)
             }), canQuit(app) {
                 t.append(Tip(id: "hog\(h.pid)", icon: "flame.fill", text: "\(app.name) is using \(Int(h.cpu))% CPU.",
-                             actionTitle: "Quit app", confirm: true,
+                             actionTitle: permissionPolicy(for: app) == .never ? nil : "Quit app",
                              action: { [weak self] in self?.quit(app) }))
             } else {
-                let target = (h.pid, h.startSec)
+                let hogTarget = PermissionTarget.from(hog: h)
+                let blocked = permissions.policy(for: hogTarget) == .never
                 t.append(Tip(id: "hog\(h.pid)", icon: "flame.fill", text: "\(h.name) is using \(Int(h.cpu))% CPU.",
-                             actionTitle: "Stop it", confirm: true,
-                             action: { [weak self] in self?.terminate(targets: [target], label: h.name) }))
+                             actionTitle: blocked ? nil : "Stop it",
+                             action: { [weak self] in self?.stopHog(h) }))
             }
         }
         if lastScan.spotlightCPU > Config.tipSpotlightCPU {
@@ -372,7 +395,8 @@ final class Monitor: ObservableObject {
         let recent = Set(candidates.sorted { idleTime($0, now: now) < idleTime($1, now: now) }.prefix(keep).map(\.rootPid))
         var idle = candidates.filter {
             let key = PidKey(pid: $0.rootPid, startSec: $0.rootStartSec)
-            return canAutoPause($0, testOverride: testOverride) && $0.runningTask == nil && $0.cpu < Config.sessionBusyCPU
+            let allowed = testOverride || permissions.decision(for: .from(group: $0), action: .pauseSession, source: .automatic) == .allow
+            return allowed && canAutoPause($0, testOverride: testOverride) && $0.runningTask == nil && $0.cpu < Config.sessionBusyCPU
                 && !pausing.contains(key) && !recent.contains($0.rootPid) && idleTime($0, now: now) >= limit
         }
         .sorted { idleTime($0, now: now) > idleTime($1, now: now) }
@@ -380,9 +404,9 @@ final class Monitor: ObservableObject {
         guard !idle.isEmpty else { return }
         for g in idle {
             pausing.insert(PidKey(pid: g.rootPid, startSec: g.rootStartSec))
-            terminate(targets: g.verifiedTargets,
-                      label: "Claude session “\(g.name)” (unused \(fmtDuration(idleTime(g, now: now))))",
-                      rootFirst: (g.rootPid, g.rootStartSec), verb: "Auto-paused")
+            executeTerminate(targets: g.verifiedTargets,
+                             label: "Claude session “\(g.name)” (unused \(fmtDuration(idleTime(g, now: now))))",
+                             rootFirst: (g.rootPid, g.rootStartSec), verb: "Auto-paused")
             if !g.fromDesktop, let tty = g.tty { tellTerminal(tty, rootPid: g.rootPid, startSec: g.rootStartSec) }
         }
         let freed = idle.reduce(0) { $0 + $1.memory }
@@ -403,16 +427,20 @@ final class Monitor: ObservableObject {
         }
     }
 
-    /// Pause every desktop session unused for 10+ minutes (from the notification button), keeping your newest one.
+    /// Pause every allowed session unused for 10+ minutes (from the notification button), keeping your newest one.
+    /// Fail-closed: only acts on sessions whose project folder is set to Always.
     func pauseUnusedNow() {
         let now = Date()
         let sessions = rows.first { $0.kind == .claudeAll }?.children ?? []
         let newest = sessions.min { idleTime($0, now: now) < idleTime($1, now: now) }?.rootPid
-        for g in idleSessions(olderThan: 600) where g.rootPid != newest { endSession(g) }
+        for g in idleSessions(olderThan: 600) where g.rootPid != newest {
+            guard permissions.decision(for: .from(group: g), action: .pauseSession, source: .automatic) == .allow else { continue }
+            executeEndSession(g)
+        }
     }
 
     /// Restart the Claude app while you're away from the Mac, once it has grown big and no session is doing anything.
-    /// Its window only shrinks on a restart; sessions are saved and reappear in the sidebar.
+    /// Fail-closed: requires Claude.app to be explicitly set to Always in Permissions.
     private func nightlyRestart(_ sessions: [ProcGroup], now: Date) {
         guard onboarded, nightlyClaudeRestart, !Demo.on,
               // If Claude binaries are running but none were recognised as sessions (e.g. after a Claude layout change),
@@ -421,10 +449,11 @@ final class Monitor: ObservableObject {
               userIdleSeconds() >= Config.stepAwayMinutes * 60,
               now.timeIntervalSince(lastNightlyRestart) > Config.claudeRestartCooldown,
               let app = rows.first(where: { $0.bundleID == "com.anthropic.claudefordesktop" }),
+              permissions.decision(for: .from(group: app), action: .relaunch, source: .automatic) == .allow,
               Double(app.memory) > Config.claudeRestartAbove,
               sessions.allSatisfy({ $0.runningTask == nil && $0.cpu < Config.sessionBusyCPU && idleTime($0, now: now) > 600 })
         else { return }
-        guard relaunch(app) else { return }
+        guard executeRelaunch(app) else { return }
         lastNightlyRestart = now
         let text = "Restarted Claude while you were away (it was using \(fmtBytes(app.memory))). Your sessions are saved in the sidebar."
         history.add(text, kind: "action")
@@ -487,7 +516,7 @@ final class Monitor: ObservableObject {
         }
     }
 
-    /// Quits the biggest app you've marked as OK to auto-quit. Never touches anything unmarked.
+    /// Quits the biggest app you've marked as OK to auto-quit (⚡) and permitted as Always. Never touches anything else.
     /// Tracks recently-attempted apps for 5 minutes so an app that blocks quit with an unsaved-document
     /// dialog doesn't wedge auto-free into retrying the same app forever instead of moving to the next one.
     @discardableResult
@@ -499,11 +528,12 @@ final class Monitor: ObservableObject {
         guard let victim = rows
             .filter({
                 guard $0.kind == .app, let id = $0.bundleID, expendable.contains(id), id != front else { return false }
-                return autoFreeAttempted[id] == nil
+                guard autoFreeAttempted[id] == nil else { return false }
+                return permissions.decision(for: .from(group: $0), action: .quit, source: .automatic) == .allow
             })
             .max(by: { $0.memory < $1.memory }) else { return false }
         if let id = victim.bundleID { autoFreeAttempted[id] = now }
-        quit(victim, logAction: false)
+        executeQuit(victim, logAction: false)
         log("Auto-quit \(victim.name) to free \(fmtBytes(victim.memory))")
         notify(title: "Freed \(fmtBytes(victim.memory))", body: "Memory was critical, so Mac Monitor quit \(victim.name) (you marked it OK to auto-quit).")
         return true
@@ -537,7 +567,10 @@ final class Monitor: ObservableObject {
         case "pause": pauseUnusedNow()
         case "free":
             let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-            for g in rows where g.kind == .app && expendable.contains(g.bundleID ?? "-") && g.bundleID != front { quit(g) }
+            for g in rows where g.kind == .app && expendable.contains(g.bundleID ?? "-") && g.bundleID != front {
+                guard permissions.decision(for: .from(group: g), action: .quit, source: .automatic) == .allow else { continue }
+                executeQuit(g)
+            }
         default: break
         }
     }
@@ -549,7 +582,104 @@ final class Monitor: ObservableObject {
         if actionLog.count > 5 { actionLog.removeLast() }
     }
 
-    // MARK: - Actions
+    // MARK: - Permissions + Actions
+
+    func permissionPolicy(for g: ProcGroup) -> PermissionPolicy? {
+        permissions.policy(for: .from(group: g))
+    }
+
+    func setPermission(_ policy: PermissionPolicy?, for g: ProcGroup) {
+        let target = PermissionTarget.from(group: g)
+        if let policy {
+            guard permissions.set(policy, for: target) else { return }
+            if policy == .never, let id = target.bundleID { expendable.remove(id) }
+        } else {
+            permissions.remove(key: target.key)
+            if let id = target.bundleID { expendable.remove(id) }
+        }
+        refreshPermissions()
+    }
+
+    func setPermissionPolicy(_ policy: PermissionPolicy, forKey key: String) {
+        let bundleID = permissionRules.first(where: { $0.key == key })?.bundleID
+        permissions.setPolicy(policy, forKey: key)
+        if policy == .never, let id = bundleID { expendable.remove(id) }
+        refreshPermissions()
+    }
+
+    func removePermission(key: String) {
+        let bundleID = permissionRules.first(where: { $0.key == key })?.bundleID
+        permissions.remove(key: key)
+        if let id = bundleID { expendable.remove(id) }
+        refreshPermissions()
+    }
+
+    func clearPermissions() {
+        permissions.clearAll()
+        expendable.removeAll()
+        refreshPermissions()
+    }
+
+    private func refreshPermissions() {
+        permissionRules = permissions.allRules()
+        tips = buildTips(sessions: rows.first { $0.kind == .claudeAll }?.children ?? [])
+    }
+
+    private func requestAction(_ action: ActionKind, target: PermissionTarget, summary: String, detail: String? = nil,
+                               execute: @escaping @MainActor () -> Void) {
+        permissionBanner = nil
+        switch permissions.decision(for: target, action: action, source: .manual) {
+        case .allow:
+            execute()
+        case .deny(let reason):
+            permissionBanner = reason
+        case .ask:
+            guard !pendingQueue.contains(where: { $0.target.key == target.key && $0.action == action }) else { return }
+            pendingQueue.append(PendingAction(target: target, action: action, summary: summary, detail: detail, execute: execute))
+            syncPending()
+        }
+    }
+
+    func confirmPendingOnce() {
+        guard !pendingQueue.isEmpty else { return }
+        let item = pendingQueue.removeFirst()
+        syncPending()
+        item.execute()
+    }
+
+    func confirmPendingAlways() {
+        guard !pendingQueue.isEmpty else { return }
+        let item = pendingQueue.removeFirst()
+        syncPending()
+        if !item.action.alwaysRequiresConfirmation {
+            permissions.set(.always, for: item.target)
+            refreshPermissions()
+        }
+        item.execute()
+    }
+
+    func confirmPendingNever() {
+        guard !pendingQueue.isEmpty else { return }
+        let item = pendingQueue.removeFirst()
+        permissions.set(.never, for: item.target)
+        if let id = item.target.bundleID { expendable.remove(id) }
+        // Drop any other queued prompts for the same target.
+        pendingQueue.removeAll { $0.target.key == item.target.key }
+        syncPending()
+        refreshPermissions()
+        permissionBanner = "\(item.target.displayName) set to Never. You can change this in Settings → Permissions."
+    }
+
+    func cancelPending() {
+        guard !pendingQueue.isEmpty else { return }
+        pendingQueue.removeFirst()
+        syncPending()
+    }
+
+    private func syncPending() {
+        pendingAction = pendingQueue.first
+        pendingCount = pendingQueue.count
+    }
 
     private func runningApps(_ g: ProcGroup) -> [NSRunningApplication] {
         NSWorkspace.shared.runningApplications.filter {
@@ -560,23 +690,72 @@ final class Monitor: ObservableObject {
 
     func canQuit(_ g: ProcGroup) -> Bool { g.kind == .app && !runningApps(g).isEmpty }
 
-    func quit(_ g: ProcGroup, logAction: Bool = true) {
+    func quit(_ g: ProcGroup) {
+        requestAction(.quit, target: .from(group: g),
+                      summary: "Quit \(g.name)?",
+                      detail: "Asks \(g.name) to quit politely so it can prompt about unsaved work.") { [weak self] in
+            self?.executeQuit(g)
+        }
+    }
+
+    func forceQuit(_ g: ProcGroup) {
+        requestAction(.forceQuit, target: .from(group: g),
+                      summary: "Force Quit \(g.name)?",
+                      detail: "Immediately stops \(g.name) without saving unsaved work. Always requires confirmation.") { [weak self] in
+            self?.executeForceQuit(g)
+        }
+    }
+
+    /// Quit + reopen. Long-running Electron/Chrome apps leak; a fresh start often hands back hundreds of MB.
+    func relaunch(_ g: ProcGroup) {
+        requestAction(.relaunch, target: .from(group: g),
+                      summary: "Relaunch \(g.name)?",
+                      detail: "Polite quit followed by reopen to reclaim \(fmtBytes(g.memory)).") { [weak self] in
+            _ = self?.executeRelaunch(g)
+        }
+    }
+
+    func endSession(_ g: ProcGroup) {
+        requestAction(.pauseSession, target: .from(group: g),
+                      summary: "Pause Claude session “\(g.name)”?",
+                      detail: "Conversation stays saved. Always/Never applies to sessions in this project folder.") { [weak self] in
+            self?.executeEndSession(g)
+        }
+    }
+
+    func killScript(_ g: ProcGroup) {
+        requestAction(.stopProcess, target: .from(group: g),
+                      summary: "Stop \(g.name)?",
+                      detail: "Sends SIGTERM, then SIGKILL after 3s if it doesn't exit.") { [weak self] in
+            self?.executeKillScript(g)
+        }
+    }
+
+    func stopHog(_ h: Hog) {
+        let target = PermissionTarget.from(hog: h)
+        requestAction(.stopProcess, target: target,
+                      summary: "Stop \(h.name)?",
+                      detail: "Using \(Int(h.cpu))% CPU. Sends SIGTERM, then SIGKILL after 3s if it doesn't exit.") { [weak self] in
+            self?.executeTerminate(targets: [(h.pid, h.startSec)], label: h.name)
+        }
+    }
+
+    private func executeQuit(_ g: ProcGroup, logAction: Bool = true) {
         guard !Demo.on else { return }
         runningApps(g).forEach { $0.terminate() }
         if logAction { log("Quit \(g.name) (\(fmtBytes(g.memory)))") }
         rescanSoon()
     }
 
-    func forceQuit(_ g: ProcGroup) {
+    private func executeForceQuit(_ g: ProcGroup) {
         guard !Demo.on else { return }
         runningApps(g).forEach { $0.forceTerminate() }
         log("Force-quit \(g.name)")
         rescanSoon()
     }
 
-    /// Quit + reopen. Long-running Electron/Chrome apps leak; a fresh start often hands back hundreds of MB.
     @discardableResult
-    func relaunch(_ g: ProcGroup) -> Bool {
+    private func executeRelaunch(_ g: ProcGroup) -> Bool {
         guard !Demo.on, let path = g.bundlePath else { return false }
         let apps = runningApps(g)
         guard !apps.isEmpty else { return false }
@@ -594,10 +773,10 @@ final class Monitor: ObservableObject {
         return true
     }
 
-    func endSession(_ g: ProcGroup) {
+    private func executeEndSession(_ g: ProcGroup) {
         guard !Demo.on else { return }
-        terminate(targets: g.verifiedTargets, label: "Claude session “\(g.name)”",
-                  rootFirst: (g.rootPid, g.rootStartSec), verb: "Paused")
+        executeTerminate(targets: g.verifiedTargets, label: "Claude session “\(g.name)”",
+                         rootFirst: (g.rootPid, g.rootStartSec), verb: "Paused")
         if !g.fromDesktop, let tty = g.tty { tellTerminal(tty, rootPid: g.rootPid, startSec: g.rootStartSec) }
     }
 
@@ -619,16 +798,16 @@ final class Monitor: ObservableObject {
         }
     }
 
-    func killScript(_ g: ProcGroup) {
+    private func executeKillScript(_ g: ProcGroup) {
         guard !Demo.on else { return }
-        terminate(targets: g.verifiedTargets, label: g.name, rootFirst: (g.rootPid, g.rootStartSec))
+        executeTerminate(targets: g.verifiedTargets, label: g.name, rootFirst: (g.rootPid, g.rootStartSec))
     }
 
     /// SIGTERM (polite: lets the process save/clean up), then SIGKILL whatever ignored it.
     /// Scans can be up to 30s old and this sequence sleeps 4.5s total; without re-verifying
     /// `(pid, startSec, uid)` before every signal, a PID that exited and got recycled by the OS
     /// would cause SIGTERM/SIGKILL to hit an unrelated user process.
-    func terminate(targets: [(pid_t, UInt64)], label: String, rootFirst: (pid_t, UInt64)? = nil, verb: String = "Stopped") {
+    private func executeTerminate(targets: [(pid_t, UInt64)], label: String, rootFirst: (pid_t, UInt64)? = nil, verb: String = "Stopped") {
         guard !Demo.on else { return }
         let me = getpid()
         let filtered = targets.filter { $0.0 > 1 && $0.0 != me && $0.1 > 0 }
@@ -701,7 +880,18 @@ final class Monitor: ObservableObject {
 
     func toggleExpendable(_ g: ProcGroup) {
         guard let id = g.bundleID else { return }
-        if expendable.contains(id) { expendable.remove(id) } else { expendable.insert(id) }
+        let target = PermissionTarget.from(group: g)
+        if expendable.contains(id) {
+            expendable.remove(id)
+        } else {
+            if permissions.policy(for: target) == .never {
+                permissionBanner = "\(g.name) is set to Never in Settings → Permissions."
+                return
+            }
+            permissions.set(.always, for: target)
+            expendable.insert(id)
+            refreshPermissions()
+        }
     }
 
     private func rescanSoon() {

@@ -29,6 +29,8 @@ struct PopoverView: View {
         VStack(alignment: .leading, spacing: 14) {
             if !m.onboarded && !Demo.on && !CommandLine.arguments.contains(where: { $0.hasPrefix("--screen=") }) {
                 OnboardingView()
+            } else if let pending = m.pendingAction {
+                PermissionPromptView(pending: pending, remaining: m.pendingCount)
             } else if screen == .settings {
                 SettingsView(close: { screen = .main })
             } else if screen == .history {
@@ -36,6 +38,7 @@ struct PopoverView: View {
             } else if screen == .tips {
                 VStack(alignment: .leading, spacing: 10) {
                     ScreenHeader(title: "Tips", close: { screen = .main })
+                    permissionBannerView
                     ScrollView {
                         VStack(spacing: 8) { ForEach(m.tips) { TipCard(tip: $0) } }
                     }
@@ -45,6 +48,7 @@ struct PopoverView: View {
                 DiskView(close: { screen = .main })
             } else {
                 HeaderView(go: { screen = $0 })
+                permissionBannerView
                 if let first = m.tips.first {
                     TipCard(tip: first)
                     if m.tips.count > 1 {
@@ -61,6 +65,22 @@ struct PopoverView: View {
         .padding(16)
         .frame(width: 380)
         .background(Demo.on ? Color(nsColor: .windowBackgroundColor) : .clear)
+    }
+
+    @ViewBuilder private var permissionBannerView: some View {
+        if let msg = m.permissionBanner {
+            HStack(spacing: 8) {
+                Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
+                Text(msg).font(.caption).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+                Button("Settings") { m.permissionBanner = nil; screen = .settings }
+                    .buttonStyle(.link).font(.caption)
+                Button { m.permissionBanner = nil } label: { Image(systemName: "xmark") }
+                    .buttonStyle(.borderless).font(.caption2).foregroundStyle(.secondary)
+            }
+            .padding(8)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.10)))
+        }
     }
 
     @ViewBuilder private var list: some View {
@@ -169,7 +189,17 @@ struct GroupRow: View {
             HStack(spacing: 8) {
                 GroupIcon(group: group).frame(width: 22, height: 22).help(helpText)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(group.name).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                    HStack(spacing: 4) {
+                        Text(group.name).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                        if canConfigurePermission, let policy = m.permissionPolicy(for: group) {
+                            Image(systemName: policy == .never ? "hand.raised.fill" : "checkmark.shield.fill")
+                                .font(.caption2)
+                                .foregroundStyle(policy == .never ? .orange : .green)
+                                .help(policy == .never
+                                      ? "Protected (Never) — change in Settings → Permissions"
+                                      : "Always allowed — change in Settings → Permissions")
+                        }
+                    }
                     Text(group.detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 if group.kind == .claudeAll {
@@ -194,6 +224,7 @@ struct GroupRow: View {
             .contentShape(Rectangle())
             .onHover { hovering = $0 }
             .onTapGesture { if group.kind == .claudeAll { withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() } } }
+            .contextMenu { rowContextMenu }
 
             if group.kind == .claudeAll && expanded {
                 ForEach(group.children) { GroupRow(group: $0, indent: true) }
@@ -223,6 +254,34 @@ struct GroupRow: View {
         }
     }
 
+    private var canConfigurePermission: Bool {
+        switch group.kind {
+        case .app: return m.canQuit(group) && !PermissionTarget.from(group: group).isProtected
+        case .claudeSession: return true
+        case .script: return !group.id.hasPrefix("vm") && !PermissionTarget.from(group: group).isProtected
+        default: return false
+        }
+    }
+
+    @ViewBuilder private var rowContextMenu: some View {
+        if canConfigurePermission {
+            let current = m.permissionPolicy(for: group)
+            if group.kind == .app && m.canQuit(group) {
+                Button("Force Quit…") { m.forceQuit(group) }
+                Divider()
+            }
+            Button(current == .never ? "✓ Never allow (protected)" : "Never allow (protect)") {
+                m.setPermission(.never, for: group)
+            }
+            Button(current == .always ? "✓ Always allow" : "Always allow") {
+                m.setPermission(.always, for: group)
+            }
+            if current != nil {
+                Button("Ask each time") { m.setPermission(nil, for: group) }
+            }
+        }
+    }
+
     @ViewBuilder private var actions: some View {
         HStack(spacing: 10) {
             switch group.kind {
@@ -232,15 +291,17 @@ struct GroupRow: View {
                            tint: marked ? .yellow : .secondary) { m.toggleExpendable(group) }
                 IconButton(icon: "arrow.clockwise", label: "Relaunch") { m.relaunch(group) }
                 IconButton(icon: "xmark.circle.fill", label: "Quit") { m.quit(group) }
-                    .contextMenu { Button("Force Quit") { m.forceQuit(group) } }
+                    .contextMenu { Button("Force Quit…") { m.forceQuit(group) } }
             case .claudeSession:
-                ConfirmButton(title: "Pause") { m.endSession(group) }
-                    .help("Stops this session to free its memory. The conversation stays saved — reopen it from the Claude sidebar to pick up where you left off. Don't pause a session that's mid-task.")
+                Button("Pause") { m.endSession(group) }
+                    .controlSize(.small).buttonStyle(.bordered)
+                    .help("Stops this session to free its memory. The conversation stays saved — reopen it from the Claude sidebar to pick up where you left off.")
             case .script where group.id.hasPrefix("vm"):
                 IconButton(icon: "info.circle", label: "Can't stop") {}
                     .help("A virtual machine started by an app. Quit or idle that app's feature to free it — stopping it directly can break the app.")
             case .script:
-                ConfirmButton(title: "Stop") { m.killScript(group) }
+                Button("Stop") { m.killScript(group) }
+                    .controlSize(.small).buttonStyle(.bordered)
             default:
                 EmptyView()
             }
@@ -275,6 +336,52 @@ enum IconCache {
         i.size = NSSize(width: 44, height: 44)
         cache[path] = i
         return i
+    }
+}
+
+/// Inline permission confirmation card (OK / Always / Never / Cancel) inside the popover.
+struct PermissionPromptView: View {
+    @EnvironmentObject var m: Monitor
+    let pending: PendingAction
+    let remaining: Int
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: pending.action.icon)
+                    .font(.title2)
+                    .foregroundStyle(pending.action == .forceQuit ? .red : .orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(pending.summary).font(.headline).fixedSize(horizontal: false, vertical: true)
+                    Text(pending.target.subtitle)
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
+                }
+                Spacer(minLength: 0)
+                if remaining > 1 {
+                    Text("1 of \(remaining)").font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            if let detail = pending.detail {
+                Text(detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Divider()
+            HStack(spacing: 8) {
+                Button("Cancel") { m.cancelPending() }
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Never") { m.confirmPendingNever() }
+                    .help("Save a Never rule for this target — blocks manual and automatic actions until removed in Settings.")
+                if !pending.action.alwaysRequiresConfirmation {
+                    Button("Always") { m.confirmPendingAlways() }
+                        .help("Save an Always rule for this target and run now.")
+                }
+                Button("OK") { m.confirmPendingOnce() }
+                    .buttonStyle(.borderedProminent)
+                    .tint(pending.action == .forceQuit ? .red : nil)
+            }
+            .controlSize(.small)
+        }
+        .padding(4)
     }
 }
 
@@ -320,7 +427,7 @@ struct SettingsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     section("Automatic help") {
-                        setting("Pause unused Claude sessions", "Conversations stay saved. Sessions running something are never paused.",
+                        setting("Pause unused Claude sessions", "Fail-closed: only pauses project folders set to Always in Permissions. Sessions running something are never paused.",
                                 isOn: $m.autoPauseEnabled) {
                             HStack(spacing: 6) {
                                 Picker("", selection: $m.smartPause) {
@@ -339,7 +446,7 @@ struct SettingsView: View {
                             Toggle("Include sessions in a terminal (it tells you how to resume in that tab)", isOn: $m.pauseTerminalSessions)
                                 .toggleStyle(.checkbox)
                         }
-                        setting("Restart Claude when I step away", "Its window only shrinks on a restart. Sessions stay in the sidebar.",
+                        setting("Restart Claude when I step away", "Fail-closed: requires Claude to be set to Always in Permissions. Sessions stay in the sidebar.",
                                 isOn: $m.nightlyClaudeRestart) {
                             HStack(spacing: 6) {
                                 Text("After")
@@ -350,7 +457,7 @@ struct SettingsView: View {
                                     .labelsHidden().frame(width: 100)
                             }
                         }
-                        setting("Free memory automatically", "When memory is critical, quits your ⚡ apps, biggest first.",
+                        setting("Free memory automatically", "When memory is critical, quits your ⚡ apps (must be Always in Permissions), biggest first.",
                                 isOn: $m.guardEnabled) {
                             if m.expendable.isEmpty {
                                 Text("No ⚡ apps yet — hover an app in the list and click ⚡.").foregroundStyle(.secondary)
@@ -363,6 +470,44 @@ struct SettingsView: View {
                                 Text("At most every")
                                 Picker("", selection: $alertEveryMinutes) { ForEach([15.0, 30, 60, 120], id: \.self) { Text("\(Int($0)) min").tag($0) } }
                                     .labelsHidden().frame(width: 100)
+                            }
+                        }
+                    }
+
+                    section("Permissions") {
+                        Text("Automatic actions only act on targets set to Always. Manual actions ask OK / Always / Never unless a rule is saved.")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        if m.permissionRules.isEmpty {
+                            Text("No saved rules yet. Click Quit, Pause, or Stop on a row — or right-click a row — to set Always or Never.")
+                                .font(.caption).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            VStack(alignment: .leading, spacing: 8) {
+                                ForEach(m.permissionRules) { rule in
+                                    HStack(spacing: 8) {
+                                        permissionIcon(rule).frame(width: 18, height: 18)
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(rule.displayName).font(.callout).lineLimit(1).truncationMode(.middle)
+                                            Text(rule.subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                                        }
+                                        Spacer(minLength: 4)
+                                        Picker("", selection: Binding(
+                                            get: { rule.policy },
+                                            set: { m.setPermissionPolicy($0, forKey: rule.key) }
+                                        )) {
+                                            Text("Always").tag(PermissionPolicy.always)
+                                            Text("Never").tag(PermissionPolicy.never)
+                                        }
+                                        .labelsHidden().controlSize(.small).frame(width: 82)
+                                        Button { m.removePermission(key: rule.key) } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                        }
+                                        .buttonStyle(.borderless).foregroundStyle(.secondary).help("Remove rule (ask each time)")
+                                    }
+                                }
+                                HStack {
+                                    Spacer()
+                                    ConfirmButton(title: "Clear all rules") { m.clearPermissions() }
+                                }
                             }
                         }
                     }
@@ -462,6 +607,21 @@ struct SettingsView: View {
     private func appName(_ id: String) -> String {
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return id }
         return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+    }
+
+    @ViewBuilder private func permissionIcon(_ rule: PermissionRule) -> some View {
+        switch rule.kind {
+        case .app:
+            if let path = rule.bundlePath {
+                Image(nsImage: IconCache.icon(path)).resizable()
+            } else {
+                Image(systemName: "app").foregroundStyle(.secondary)
+            }
+        case .claudeProject:
+            Image(systemName: "terminal").foregroundStyle(.secondary)
+        case .script:
+            Image(systemName: "gearshape.2").foregroundStyle(.secondary)
+        }
     }
 
     /// A titled group drawn as a rounded card, like System Settings.
