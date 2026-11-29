@@ -192,6 +192,9 @@ enum GateDecision: Equatable {
 struct PendingAction: Identifiable {
     let id = UUID()
     let target: PermissionTarget
+    /// Per-instance identifier (e.g. `ProcGroup.id`) used to deduplicate identical clicks without
+    /// dropping distinct sessions that share the same `PermissionTarget.key` (e.g. two sessions in one folder).
+    let dedupKey: String
     let action: ActionKind
     let summary: String
     let detail: String?

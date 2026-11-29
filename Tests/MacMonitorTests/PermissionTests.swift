@@ -156,4 +156,43 @@ struct PermissionTests {
         // Cleanup expendable key from UserDefaults so tests don't leave user prefs dirty.
         m.clearPermissions()
     }
+
+    /// Proves two Claude sessions in the same project folder are both queued during a batch pause
+    /// (not dropped by target-key deduplication) and that clicking Always drains both without re-prompting.
+    @Test @MainActor func batchSessionsInSameFolderAreNotDroppedAndAlwaysDrainsAll() {
+        let store = PermissionStore(fileURL: tempStoreURL("batch"), persist: false)
+        let m = Monitor(permissions: store)
+        let s1 = ProcGroup(id: "s101", kind: .claudeSession, name: "Session 1", rootPid: 101, cwd: "/Users/test/dev/shop-app")
+        let s2 = ProcGroup(id: "s102", kind: .claudeSession, name: "Session 2", rootPid: 102, cwd: "/Users/test/dev/shop-app")
+
+        m.endSession(s1)
+        m.endSession(s2)
+        #expect(m.pendingCount == 2)
+
+        // Clicking Always saves Always for the folder and drains both queued sessions cleanly.
+        m.confirmPendingAlways()
+        #expect(m.pendingCount == 0)
+        #expect(m.pendingAction == nil)
+        #expect(m.permissionPolicy(for: s1) == .always)
+    }
+
+    /// Proves Monitor.init() prunes stale `expendable` (⚡) entries that lack an explicit `Always` rule
+    /// in `permissions.json`, keeping the ⚡ UI strictly fail-closed on upgrade.
+    @Test @MainActor func monitorInitPrunesExpendableWithoutAlwaysRule() {
+        let prevExpendable = UserDefaults.standard.object(forKey: "expendable")
+        defer {
+            if let prevExpendable { UserDefaults.standard.set(prevExpendable, forKey: "expendable") }
+            else { UserDefaults.standard.removeObject(forKey: "expendable") }
+        }
+        UserDefaults.standard.set(["com.spotify.client", "com.tinyspeck.slackmacgap"], forKey: "expendable")
+
+        let store = PermissionStore(fileURL: tempStoreURL("upgrade"), persist: false)
+        let slack = PermissionTarget.from(group: ProcGroup(id: "/Applications/Slack.app", kind: .app, name: "Slack",
+                                                           bundlePath: "/Applications/Slack.app", bundleID: "com.tinyspeck.slackmacgap"))
+        store.set(.always, for: slack)
+
+        let m = Monitor(permissions: store)
+        #expect(m.expendable.contains("com.tinyspeck.slackmacgap"))
+        #expect(!m.expendable.contains("com.spotify.client"))
+    }
 }

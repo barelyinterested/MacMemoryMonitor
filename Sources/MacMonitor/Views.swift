@@ -858,7 +858,7 @@ struct OnboardingView: View {
                 legend(.red, "Out of memory — this is the lag you feel")
             case 1:
                 Text("Let it help automatically?").font(.title3.weight(.semibold))
-                Toggle("Pause Claude Code sessions I haven't used in 15 min (conversations stay saved)", isOn: $m.autoPauseEnabled)
+                Toggle("Pause unused Claude Code sessions after 15 min (only project folders set to Always in Permissions)", isOn: $m.autoPauseEnabled)
                 Toggle("Warn me when memory runs out", isOn: $m.alertsEnabled)
                 Text("You can mark apps that are OK to quit automatically later by hovering them and clicking ⚡.").font(.caption).foregroundStyle(.secondary)
             default:

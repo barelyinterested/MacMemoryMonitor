@@ -92,10 +92,10 @@ final class Monitor: ObservableObject {
         menuBarStyle = d.string(forKey: "menuBarStyle") ?? "percent"
         onboarded = d.bool(forKey: "onboarded")
         permissionRules = self.permissions.allRules()
-        // Keep expendable reconciled: any bundleID set to Never must not remain in expendable.
-        for rule in permissionRules where rule.policy == .never {
-            if let id = rule.bundleID { expendable.remove(id) }
-        }
+        // Strict fail-closed reconciliation: an app may only remain in `expendable` (⚡) if it has
+        // an explicit `Always` rule in `permissions.json`, so the UI never displays ⚡ as active
+        // for an app that `autoFree()` would silently deny (e.g. after upgrading from Phase 1).
+        expendable = expendable.filter { self.permissions.policy(forKey: "app:\($0)") == .always }
     }
 
     func start() {
@@ -633,8 +633,10 @@ final class Monitor: ObservableObject {
     }
 
     /// Central choke point for all manual actions. Queues (rather than replacing) undecided prompts
-    /// so batch tips (e.g. "Quit 3 unused apps") ask for each target in turn without stacking modals.
-    private func requestAction(_ action: ActionKind, target: PermissionTarget, summary: String, detail: String? = nil,
+    /// so batch tips (e.g. "Quit 3 unused apps" or "Pause 2 sessions in the same folder") ask cleanly
+    /// without stacking modals or dropping distinct sessions that share a project-folder key.
+    private func requestAction(_ action: ActionKind, target: PermissionTarget, dedupKey: String,
+                               summary: String, detail: String? = nil,
                                execute: @escaping @MainActor () -> Void) {
         permissionBanner = nil
         switch permissions.decision(for: target, action: action, source: .manual) {
@@ -643,8 +645,9 @@ final class Monitor: ObservableObject {
         case .deny(let reason):
             permissionBanner = reason
         case .ask:
-            guard !pendingQueue.contains(where: { $0.target.key == target.key && $0.action == action }) else { return }
-            pendingQueue.append(PendingAction(target: target, action: action, summary: summary, detail: detail, execute: execute))
+            guard !pendingQueue.contains(where: { $0.dedupKey == dedupKey && $0.action == action }) else { return }
+            pendingQueue.append(PendingAction(target: target, dedupKey: dedupKey, action: action,
+                                              summary: summary, detail: detail, execute: execute))
             syncPending()
         }
     }
@@ -659,12 +662,18 @@ final class Monitor: ObservableObject {
     func confirmPendingAlways() {
         guard !pendingQueue.isEmpty else { return }
         let item = pendingQueue.removeFirst()
-        syncPending()
+        var alsoExecute: [PendingAction] = []
         if !item.action.alwaysRequiresConfirmation {
             permissions.set(.always, for: item.target)
+            // Any remaining queued non-ForceQuit actions for the same target (e.g. a 2nd Claude session
+            // in the same folder from a batch Pause tip) are now permitted and run without re-prompting.
+            alsoExecute = pendingQueue.filter { $0.target.key == item.target.key && !$0.action.alwaysRequiresConfirmation }
+            pendingQueue.removeAll { $0.target.key == item.target.key && !$0.action.alwaysRequiresConfirmation }
             refreshPermissions()
         }
+        syncPending()
         item.execute()
+        alsoExecute.forEach { $0.execute() }
     }
 
     func confirmPendingNever() {
@@ -700,7 +709,7 @@ final class Monitor: ObservableObject {
     func canQuit(_ g: ProcGroup) -> Bool { g.kind == .app && !runningApps(g).isEmpty }
 
     func quit(_ g: ProcGroup) {
-        requestAction(.quit, target: .from(group: g),
+        requestAction(.quit, target: .from(group: g), dedupKey: g.id,
                       summary: "Quit \(g.name)?",
                       detail: "Asks \(g.name) to quit politely so it can prompt about unsaved work.") { [weak self] in
             self?.executeQuit(g)
@@ -708,7 +717,7 @@ final class Monitor: ObservableObject {
     }
 
     func forceQuit(_ g: ProcGroup) {
-        requestAction(.forceQuit, target: .from(group: g),
+        requestAction(.forceQuit, target: .from(group: g), dedupKey: g.id,
                       summary: "Force Quit \(g.name)?",
                       detail: "Immediately stops \(g.name) without saving unsaved work. Always requires confirmation.") { [weak self] in
             self?.executeForceQuit(g)
@@ -717,7 +726,7 @@ final class Monitor: ObservableObject {
 
     /// Quit + reopen. Long-running Electron/Chrome apps leak; a fresh start often hands back hundreds of MB.
     func relaunch(_ g: ProcGroup) {
-        requestAction(.relaunch, target: .from(group: g),
+        requestAction(.relaunch, target: .from(group: g), dedupKey: g.id,
                       summary: "Relaunch \(g.name)?",
                       detail: "Polite quit followed by reopen to reclaim \(fmtBytes(g.memory)).") { [weak self] in
             _ = self?.executeRelaunch(g)
@@ -725,7 +734,7 @@ final class Monitor: ObservableObject {
     }
 
     func endSession(_ g: ProcGroup) {
-        requestAction(.pauseSession, target: .from(group: g),
+        requestAction(.pauseSession, target: .from(group: g), dedupKey: g.id,
                       summary: "Pause Claude session “\(g.name)”?",
                       detail: "Conversation stays saved. Always/Never applies to sessions in this project folder.") { [weak self] in
             self?.executeEndSession(g)
@@ -733,7 +742,7 @@ final class Monitor: ObservableObject {
     }
 
     func killScript(_ g: ProcGroup) {
-        requestAction(.stopProcess, target: .from(group: g),
+        requestAction(.stopProcess, target: .from(group: g), dedupKey: g.id,
                       summary: "Stop \(g.name)?",
                       detail: "Sends SIGTERM, then SIGKILL after 3s if it doesn't exit.") { [weak self] in
             self?.executeKillScript(g)
@@ -742,7 +751,7 @@ final class Monitor: ObservableObject {
 
     func stopHog(_ h: Hog) {
         let target = PermissionTarget.from(hog: h)
-        requestAction(.stopProcess, target: target,
+        requestAction(.stopProcess, target: target, dedupKey: "hog:\(h.pid):\(h.startSec)",
                       summary: "Stop \(h.name)?",
                       detail: "Using \(Int(h.cpu))% CPU. Sends SIGTERM, then SIGKILL after 3s if it doesn't exit.") { [weak self] in
             self?.executeTerminate(targets: [(h.pid, h.startSec)], label: h.name)
