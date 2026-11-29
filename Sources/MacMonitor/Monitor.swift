@@ -51,6 +51,8 @@ final class Monitor: ObservableObject {
         didSet {
             if visible && !oldValue { scanNow() }
             if !visible && oldValue {
+                // Closing the popover cancels unconfirmed prompts so a stale confirmation never lingers
+                // across sessions and gets accidentally confirmed later.
                 pendingQueue.removeAll()
                 syncPending()
                 permissionBanner = nil
@@ -583,6 +585,11 @@ final class Monitor: ObservableObject {
     }
 
     // MARK: - Permissions + Actions
+    //
+    // Every manual and automatic process-ending path must flow through `PermissionStore` before
+    // reaching the `private` `execute*` helpers below. `expendable` (⚡) is kept reconciled with
+    // `permissions`: setting an app to `Never` or removing its rule clears ⚡ so the two lists
+    // can never disagree.
 
     func permissionPolicy(for g: ProcGroup) -> PermissionPolicy? {
         permissions.policy(for: .from(group: g))
@@ -625,6 +632,8 @@ final class Monitor: ObservableObject {
         tips = buildTips(sessions: rows.first { $0.kind == .claudeAll }?.children ?? [])
     }
 
+    /// Central choke point for all manual actions. Queues (rather than replacing) undecided prompts
+    /// so batch tips (e.g. "Quit 3 unused apps") ask for each target in turn without stacking modals.
     private func requestAction(_ action: ActionKind, target: PermissionTarget, summary: String, detail: String? = nil,
                                execute: @escaping @MainActor () -> Void) {
         permissionBanner = nil

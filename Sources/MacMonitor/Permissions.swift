@@ -19,6 +19,17 @@ enum PermissionKind: String, Codable {
 }
 
 /// Stable identity for an actionable target (app, Claude project folder, or background script).
+///
+/// Keying rules intentionally avoid ephemeral PIDs and mutable display names:
+/// - Apps key by `bundleID` (fallback: canonical `bundlePath`). If an app changes bundle ID
+///   (e.g. Teams v1 → v2), it produces a new key and fails closed (prompts again) rather than
+///   inheriting permissions by display name.
+/// - Claude sessions key by canonical project folder (`claude-cwd:`) because session PIDs change
+///   every run and users typically want per-repo protection independent of `Claude.app` itself.
+/// - Interpreted scripts key by executable + script (`script:<exec>|<script>`) so allowing one
+///   `node`/`python` script doesn't silently authorize stopping every process using that runtime.
+/// - System services, VMs, PID <= 1, and this app itself are marked `isProtected` and hard-denied
+///   before any persisted rule is consulted.
 struct PermissionTarget: Equatable {
     let key: String
     let kind: PermissionKind
@@ -34,6 +45,7 @@ struct PermissionTarget: Equatable {
             return PermissionTarget(key: "protected:system", kind: .script, displayName: g.name,
                                     subtitle: "System process", bundleID: nil, bundlePath: nil, isProtected: true)
         case .claudeAll:
+            // Synthetic aggregate row — permissions apply per project session, never to the parent row.
             return PermissionTarget(key: "protected:claude-all", kind: .claudeProject, displayName: g.name,
                                     subtitle: "All Claude sessions", bundleID: nil, bundlePath: nil, isProtected: true)
         case .app:
@@ -42,14 +54,18 @@ struct PermissionTarget: Equatable {
                 return PermissionTarget(key: "app:\(id)", kind: .app, displayName: g.name,
                                         subtitle: id, bundleID: id, bundlePath: g.bundlePath, isProtected: isSelf)
             }
+            // Unsigned or helper bundles without a CFBundleIdentifier fall back to their canonical .app path.
             if let path = g.bundlePath, !path.isEmpty {
                 let norm = (path as NSString).standardizingPath
                 return PermissionTarget(key: "path:\(norm)", kind: .app, displayName: g.name,
                                         subtitle: norm, bundleID: nil, bundlePath: norm, isProtected: false)
             }
+            // Refuse to fall back to displayName: an app with neither bundle ID nor path cannot be safely identified.
             return PermissionTarget(key: "protected:app-unknown", kind: .app, displayName: g.name,
                                     subtitle: "Unidentified app", bundleID: nil, bundlePath: nil, isProtected: true)
         case .claudeSession:
+            // Session PIDs are ephemeral and separate from Claude.app; keying by project directory lets a user
+            // protect specific repos (Never) while allowing auto-pause on scratch folders (Always).
             let rawCwd = g.cwd ?? ""
             let norm = rawCwd.isEmpty ? "" : (rawCwd as NSString).standardizingPath
             if !norm.isEmpty {
@@ -63,6 +79,7 @@ struct PermissionTarget: Equatable {
                                     displayName: "Claude · \(g.name)", subtitle: "Unknown folder",
                                     bundleID: nil, bundlePath: nil, isProtected: false)
         case .script:
+            // Virtualization VMs are owned by host apps (stopping them directly can corrupt/break the host).
             if g.id.hasPrefix("vm") || g.rootPid <= 1 || g.rootPid == getpid() {
                 return PermissionTarget(key: "protected:\(g.id)", kind: .script, displayName: g.name,
                                         subtitle: "Protected process", bundleID: nil, bundlePath: nil, isProtected: true)
@@ -70,6 +87,8 @@ struct PermissionTarget: Equatable {
             if let exec = g.execPath, !exec.isEmpty {
                 let normExec = (exec as NSString).standardizingPath
                 if let script = g.scriptIdentity, !script.isEmpty {
+                    // Scope interpreter rules to the specific script so "Always" for one Node/Python job
+                    // does not grant permission to kill unrelated scripts running under the same binary.
                     return PermissionTarget(key: "script:\(normExec)|\(script)", kind: .script,
                                             displayName: g.name, subtitle: "\(normExec) · \(script)",
                                             bundleID: nil, bundlePath: nil, isProtected: false)
@@ -179,7 +198,9 @@ struct PendingAction: Identifiable {
     let execute: @MainActor () -> Void
 }
 
-/// Persisted allow/deny permission rules (`Always` / `Never`), stored atomically as JSON.
+/// Persisted allow/deny permission rules (`Always` / `Never`).
+/// Stored in `Application Support/MacMemoryMonitor/permissions.json` rather than `UserDefaults`
+/// so rules are human-readable, atomically written, and preserved when the user clicks "Reset to defaults".
 final class PermissionStore {
     private struct Saved: Codable {
         var version: Int = 1
@@ -223,7 +244,15 @@ final class PermissionStore {
     }
 
     /// Evaluates whether an action should proceed, prompt the user, or be blocked.
-    /// Automatic actions are fail-closed: only targets explicitly set to `Always` are allowed.
+    ///
+    /// Decision matrix:
+    /// - `isProtected` or `.never`: always `.deny` (hard-deny layer cannot be overridden by rules).
+    /// - `.always`: `.allow` for normal actions, EXCEPT `Force Quit` (`alwaysRequiresConfirmation`),
+    ///   which still asks manually and is denied automatically — saving "Always" for polite Quit
+    ///   must never silently authorize an immediate data-losing kill.
+    /// - Undecided (`nil`): **fail-closed** for `.automatic` (returns `.deny` instead of popping a
+    ///   focus-stealing modal while the user is typing in another app); returns `.ask` for `.manual`
+    ///   so the popover can prompt OK / Always / Never.
     func decision(for target: PermissionTarget, action: ActionKind, source: ActionSource) -> GateDecision {
         if target.isProtected {
             return .deny("\(target.displayName) is protected and can't be stopped.")

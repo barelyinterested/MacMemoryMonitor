@@ -340,6 +340,8 @@ enum IconCache {
 }
 
 /// Inline permission confirmation card (OK / Always / Never / Cancel) inside the popover.
+/// Rendered inline instead of a modal `NSAlert` so it never steals focus from other apps and
+/// doesn't conflict with the popover's `outsideClick` dismissal monitor.
 struct PermissionPromptView: View {
     @EnvironmentObject var m: Monitor
     let pending: PendingAction
@@ -375,6 +377,7 @@ struct PermissionPromptView: View {
                     Button("Always") { m.confirmPendingAlways() }
                         .help("Save an Always rule for this target and run now.")
                 }
+                // Intentionally no `.defaultAction` shortcut so pressing Return can't accidentally confirm a quit/kill.
                 Button("OK") { m.confirmPendingOnce() }
                     .buttonStyle(.borderedProminent)
                     .tint(pending.action == .forceQuit ? .red : nil)
